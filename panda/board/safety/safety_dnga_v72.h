@@ -167,7 +167,9 @@ static int dnga_v72_rx_hook(CANPacket_t *m) {
   return 1;
 }
 
-static bool dnga_v72_steer_candidate_ok(CANPacket_t *m) {
+// Host-native tests exercise this candidate; the production TX hook never calls it.
+// Keep strict -Werror builds working without enabling the candidate for actuation.
+static bool __attribute__((unused)) dnga_v72_steer_candidate_ok(CANPacket_t *m) {
   if ((GET_ADDR(m) != DNGA_V72_STEER_ADDR) ||
       (GET_BUS(m) != 0) || (GET_LEN(m) != 8) ||
       !dnga_v72_steer_checksum_ok(m)) {
