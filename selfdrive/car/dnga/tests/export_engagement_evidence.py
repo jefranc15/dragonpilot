@@ -15,6 +15,27 @@ FIELDS = ["file", "mono_ns", "event", "bus", "address", "dlc", "data",
           "candidate", "value", "integrity"]
 
 
+# Observed additive checksum residuals from four uploaded factory-CAN rlogs.
+# Evidence only: matching checksum is not authenticity or independent ECU ACK.
+CHECKSUM_OBSERVED = {
+  0x208: (6, 8), 0xA1: (8, 8), 0xA4: (8, 8),
+  0x1A0: (8, 9), 0x1AB: (8, 9), 0x1D0: (8, 9),
+  0x271: (8, 10), 0x273: (8, 10), 0x274: (8, 10),
+  0x277: (8, 10),
+}
+
+
+def observed_integrity(addr, data):
+  spec = CHECKSUM_OBSERVED.get(addr)
+  if spec is None:
+    return "not_verified"
+  length, residual = spec
+  if len(data) != length:
+    return "invalid_length"
+  expected = (addr + sum(data[:-1]) + residual) & 255
+  return "observed_checksum_pass" if expected == data[-1] else "observed_checksum_fail"
+
+
 def describe(bus, addr, data):
   if bus == 2 and addr == 0x273:
     v = decode_stock_acc_cmd_273(data)
@@ -23,27 +44,33 @@ def describe(bus, addr, data):
             "invalid" if v is None else "known_decoder_pass")
   expected = {0x208: (0, 6), 0x207: (0, 6), 0xA1: (0, 8),
               0xA4: (0, 8), 0x277: (1, 8), 0x274: (2, 8),
-              0x1AB: (0, 8)}
+              0x1AB: (0, 8), 0x1A0: (0, 8),
+              0x271: (2, 8), 0x1D0: (2, 8)}
   if addr not in expected or bus != expected[addr][0]:
     return ("raw_only", "", "not_checked")
   if len(data) != expected[addr][1]:
     return ("malformed", "", "invalid_length")
+  integrity = observed_integrity(addr, data)
+  if addr == 0x1A0:
+    return ("wheel_speed_raw_candidate", str(int.from_bytes(data[:3], "big")), integrity)
+  if addr in (0x271, 0x1D0):
+    return ("factory_frame_candidate", "", integrity)
   if addr in (0x207, 0x208):
     return ("button_candidate", "set=%d res=%d cancel=%d main_bit=%d ready_bit=%d" %
             (bool(data[0]&32), bool(data[0]&64), bool(data[0]&16),
-             bool(data[0]&128), bool(data[1]&2)), "not_verified")
+             bool(data[0]&128), bool(data[1]&2)), integrity)
   if addr == 0xA1:
-    return ("brake_candidate", str(int(bool(data[0]&32))), "not_verified")
+    return ("brake_candidate", str(int(bool(data[0]&32))), integrity)
   if addr == 0xA4:
     raw = ((data[1]&3)<<10) | (data[2]<<2) | (data[3]>>6)
-    return ("driver_torque_candidate", str(raw-4096 if raw&2048 else raw), "not_verified")
+    return ("driver_torque_candidate", str(raw-4096 if raw&2048 else raw), integrity)
   if addr == 0x277:
-    return ("gas_raw_candidate", str((data[1]<<8)|data[2]), "not_verified")
+    return ("gas_raw_candidate", str((data[1]<<8)|data[2]), integrity)
   if addr == 0x274:
     return ("camera_lkas_hud", "set=%d engaged=%d lda_off=%d aeb=%d" %
             (bool(data[2]&8), bool(data[3]&64), bool(data[1]&32),
-             bool(data[2]&128)), "not_verified")
-  return ("lkc_button_candidate", str(int(bool(data[4]&8))), "not_verified")
+             bool(data[2]&128)), integrity)
+  return ("lkc_button_candidate", str(int(bool(data[4]&8))), integrity)
 
 
 def main():
