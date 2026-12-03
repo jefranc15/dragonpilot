@@ -265,6 +265,44 @@ int main(void) {
     in.physical_request=false;
     check("fresh explicit request after fault rearms policy",dnga_auth_step(&auth,in));
   }
+  // Timing from real SET/camera-request transitions. ECU ACK below is
+  // a SYNTHETIC input; the logs did not establish such an independent ACK.
+  const uint32_t observed_delays[]={60U,100U};
+  for (unsigned int i=0;i<2U;i++) {
+    auth=(DngaAuthState){0};
+    in=(DngaAuthInputs){.inputs_verified=true,.inputs_fresh=true,.now_ms=1000U};
+    check("delayed ACK: idle disarmed",!dnga_auth_step(&auth,in));
+    in.physical_request=true; in.now_ms+=100U;
+    check("delayed ACK: press disarmed",!dnga_auth_step(&auth,in));
+    in.physical_request=false; in.now_ms+=200U;
+    check("delayed ACK: release pending",!dnga_auth_step(&auth,in) && auth.pending_ack);
+    in.now_ms+=observed_delays[i];
+    check("camera request timing alone cannot arm",!dnga_auth_step(&auth,in));
+    in.ecu_engaged=true;
+    check("synthetic verified ACK inside window arms",dnga_auth_step(&auth,in));
+    in.ecu_engaged=false;
+    check("verified ACK loss disarms",!dnga_auth_step(&auth,in));
+  }
+  for (unsigned int i=0;i<5U;i++) {
+    auth=(DngaAuthState){0};
+    in=(DngaAuthInputs){.inputs_verified=true,.inputs_fresh=true,.now_ms=1000U};
+    dnga_auth_step(&auth,in);
+    in.physical_request=true; dnga_auth_step(&auth,in);
+    in.physical_request=false; dnga_auth_step(&auth,in);
+    DngaAuthInputs interrupted=in;
+    switch(i) {
+      case 0: interrupted.now_ms+=501U; interrupted.ecu_engaged=true; break;
+      case 1: interrupted.cancel=true; break;
+      case 2: interrupted.brake=true; break;
+      case 3: interrupted.inputs_fresh=false; break;
+      default: interrupted.physical_request=true; break;
+    }
+    check("pending ACK timeout/override/new press clears authorization",
+          !dnga_auth_step(&auth,interrupted) && !auth.pending_ack);
+    in.now_ms+=600U; in.ecu_engaged=true;
+    check("late ACK alone cannot arm",!dnga_auth_step(&auth,in));
+  }
+
   // Real encoder fixtures supplied by the OnePlus SSH transcript.
   const uint8_t actual[][8]={
     {0x00,0x00,0x60,0x40,0,0,0,0x79},
