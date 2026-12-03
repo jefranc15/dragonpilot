@@ -98,8 +98,20 @@ synthetic-format checks in a host-native harness.
 - Only a qualified vehicle safety validation process could justify a
   physical driving test after these gates.
 
-**No full Panda firmware build, flash, or connected-vehicle validation
-has been performed here.**
+**Device build status:** OnePlus 3T SSH transcript reports a successful STM32F4
+firmware compile and debug signing at `24b660e`; this is not a hardware test.
+The signed image SHA-256 reported was
+`d715e8be4d0d553f28016912bfdc6b9c71d9469d409ba15abbc490294193fd6b`.
+No flash or physical forwarding/relay validation has been demonstrated.
+
+### Shared TX dispatcher fault correction
+
+`safety_tx_hook` returns -1 when relay malfunction is latched, but the old
+`can_send` accepted any nonzero return value. Host sends now require a
+strictly positive result. The explicit internal forwarding path is unchanged;
+physical relay behavior and other safety modes still require regression/HIL
+validation. A source-contract test guards this change. The model 29 TX lock
+and the host-side no-transmit guard remain unchanged. Rebuild after this fix.
 
 ## Branch/source inspection (do not install)
 

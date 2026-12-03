@@ -5,6 +5,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[4]
 SAFETY = (ROOT / "panda/board/safety.h").read_text()
+CAN_COMMON = (ROOT / "panda/board/drivers/can_common.h").read_text()
 V72 = (ROOT / "panda/board/safety/safety_dnga_v72.h").read_text()
 V70 = (ROOT / "panda/board/safety/safety_dnga_stock.h").read_text()
 IFACE = (ROOT / "selfdrive/car/dnga/interface.py").read_text()
@@ -50,6 +51,12 @@ class V72SourceIsolationTests(unittest.TestCase):
     for banned in ("dnga_create_brake_command", "dnga_create_accel_command",
                    "dnga_create_hud"):
       self.assertNotIn(banned, CTRL)
+
+  def test_host_tx_dispatch_rejects_negative_relay_fault_result(self):
+    self.assertIn("relay_malfunction ? -1 : current_hooks->tx(to_send)", SAFETY)
+    body = CAN_COMMON.split("void can_send(", 1)[1]
+    self.assertIn("skip_tx_hook || safety_tx_hook(to_push) > 0", body)
+    self.assertNotIn("safety_tx_hook(to_push) != 0", body)
 
   def test_v72_provisional_not_road_certified(self):
     self.assertIn("BENCH-ONLY", V72)

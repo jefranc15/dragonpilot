@@ -83,7 +83,7 @@ static int dnga_v72_decode_steer(CANPacket_t *m) {
 }
 
 static int dnga_v72_decode_driver(CANPacket_t *m) {
-  // DBC 0x164 MAIN_TORQUE : 9|12@0-, pending raw-log verification.
+  // DBC message 164 decimal (0xA4) MAIN_TORQUE : 9|12@0-, pending raw-log verification.
   int raw = (((int)GET_BYTE(m, 1) & 0x3) << 10) |
             ((int)GET_BYTE(m, 2) << 2) |
             ((int)GET_BYTE(m, 3) >> 6);
