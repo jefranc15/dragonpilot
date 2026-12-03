@@ -65,6 +65,7 @@ static bool addr_safety_check(CANPacket_t *m,const addr_checks *checks,
 
 #include "panda/board/safety/safety_dnga_v72.h"
 #include "panda/board/safety/safety_dnga_v6_stocklong_bench.h"
+#include "selfdrive/car/dnga/tests/dnga_auth_policy.h"
 
 static int failed = 0;
 static int count = 0;
@@ -225,6 +226,65 @@ int main(void) {
   check("V6-derived mode LIN denied",dnga_v6_stocklong_bench_hooks.tx_lin(0,NULL,0)==0);
   check("V6-derived mode reverse forwarding",dnga_v6_stocklong_bench_hooks.fwd(0,&wheel)==2);
   check("V6-derived mode bus1 not forwarded",dnga_v6_stocklong_bench_hooks.fwd(1,&wheel)==-1);
+  // Authorization contract on synthetic independently verified observations.
+  DngaAuthState auth={0};
+  DngaAuthInputs in={.inputs_verified=true,.inputs_fresh=true,.ecu_engaged=true,
+                     .physical_request=true};
+  check("auth startup with held request is denied",!dnga_auth_step(&auth,in));
+  in.physical_request=false;
+  check("auth release alone does not arm",!dnga_auth_step(&auth,in));
+  in.physical_request=true;
+  check("auth press alone does not arm",!dnga_auth_step(&auth,in));
+  in.physical_request=false;
+  check("auth fresh press-release arms policy",dnga_auth_step(&auth,in));
+  check("auth healthy state stays armed",dnga_auth_step(&auth,in));
+  const char *fault_labels[]={"unverified inputs","stale inputs","ECU disengage","cancel","brake","gas","driver override","fault"};
+  for (unsigned int i=0;i<8U;i++) {
+    auth=(DngaAuthState){0};
+    in=(DngaAuthInputs){.inputs_verified=true,.inputs_fresh=true,.ecu_engaged=true};
+    dnga_auth_step(&auth,in);
+    in.physical_request=true; dnga_auth_step(&auth,in);
+    in.physical_request=false; dnga_auth_step(&auth,in);
+    DngaAuthInputs bad=in;
+    switch(i) {
+      case 0: bad.inputs_verified=false; break;
+      case 1: bad.inputs_fresh=false; break;
+      case 2: bad.ecu_engaged=false; break;
+      case 3: bad.cancel=true; break;
+      case 4: bad.brake=true; break;
+      case 5: bad.gas=true; break;
+      case 6: bad.driver_override=true; break;
+      default: bad.fault=true; break;
+    }
+    check(fault_labels[i],!dnga_auth_step(&auth,bad));
+    in.physical_request=true;
+    check("no automatic rearm with held request",!dnga_auth_step(&auth,in));
+    in.physical_request=false;
+    check("release after fault does not arm",!dnga_auth_step(&auth,in));
+    in.physical_request=true; dnga_auth_step(&auth,in);
+    in.physical_request=false;
+    check("fresh explicit request after fault rearms policy",dnga_auth_step(&auth,in));
+  }
+  // Real encoder fixtures supplied by the OnePlus SSH transcript.
+  const uint8_t actual[][8]={
+    {0x00,0x00,0x60,0x40,0,0,0,0x79},
+    {0xff,0x61,0x60,0x40,0,0,0,0xd9},
+    {0xfe,0xc2,0x60,0x40,0,0,0,0x39},
+    {0xff,0x63,0x60,0x40,0,0,0,0xdb},
+    {0x00,0x04,0x60,0x40,0,0,0,0x7d},
+    {0x00,0xa5,0x60,0x40,0,0,0,0x1e},
+    {0x00,0x06,0x60,0x40,0,0,0,0x7f},
+  };
+  const int expected[]={0,-5,-10,-5,0,5,0};
+  set_dummy_fresh_inputs();
+  for (unsigned int i=0;i<7U;i++) {
+    CANPacket_t m=msg(0x1D0U,0,8);
+    memcpy(m.data,actual[i],8U);
+    check("actual encoder checksum and signed torque",dnga_v72_steer_checksum_ok(&m) &&
+      dnga_v72_decode_steer(&m)==expected[i]);
+    check("actual encoder candidate passes synthetic bounds",dnga_v72_steer_candidate_ok(&m));
+    check("actual encoder fixture still blocked by firmware",dnga_v6_stocklong_bench_hooks.tx(&m)==0);
+  }
   printf("V72_NATIVE_TESTS=%d FAILURES=%d TX_LOCKED=YES\n",count,failed);
   return failed==0?0:1;
 }

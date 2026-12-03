@@ -17,8 +17,10 @@ static int dnga_v6_stocklong_bench_rx_hook(CANPacket_t *m) {
     }
   }
   // Keep the V7.2 observation/deny policy; wheel speed cannot authorize TX.
-  controls_allowed = true;
-  return dnga_v72_rx_hook(m);
+  const int valid = dnga_v72_rx_hook(m);
+  // No trusted engagement adapter yet. An arbitrary RX frame cannot arm.
+  controls_allowed = false;
+  return valid;
 }
 
 static const addr_checks *dnga_v6_stocklong_bench_init(int16_t param) {
