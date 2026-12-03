@@ -64,7 +64,7 @@ class CarInterface(CarInterfaceBase):
     ret = CarInterfaceBase.get_std_params(candidate, fingerprint)
     ret.carName = "dnga"
     # V7.2 bench-only: firmware denies every host TX, including steering.
-    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.dngaV72)]
+    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.dnga_stock)]
     ret.safetyConfigs[0].safetyParam = 1
     ret.transmissionType = car.CarParams.TransmissionType.automatic
     ret.radarOffCan = True
