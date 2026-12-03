@@ -1,7 +1,8 @@
 """DNGA V7.1 OEM-follow shadow controller (factory longitudinal unchanged).
 
 Toyota's original camera 0x271/0x273/0x274 messages are forwarded by the
-matching dedicated Panda safety hook. OP transmits only 0x1D0 steering.
+matching dedicated Panda safety hook. Model 29 emits no host CAN;
+legacy model 28 retains its prior steering-only path.
 Factory brake/pump and OP vision-turn proposals are shadow only: never sent.
 """
 
@@ -62,8 +63,10 @@ class CarController:
 
     # Never silently use this controller with OP longitudinal enabled:
     # its sole-owner camera forwarding needs a different Panda safety model.
-    if CP.openpilotLongitudinalControl or CP.safetyConfigs[0].safetyModel != car.CarParams.SafetyModel.dngaStock:
-      raise RuntimeError("V7 stocklong requires factory longitudinal and dngaStock Panda safety")
+    mode = CP.safetyConfigs[0].safetyModel
+    self.bench_only = mode == car.CarParams.SafetyModel.dngaV72
+    if CP.openpilotLongitudinalControl or mode not in (car.CarParams.SafetyModel.dngaStock, car.CarParams.SafetyModel.dngaV72):
+      raise RuntimeError("V7 stocklong requires factory longitudinal and matching DNGA Panda safety")
 
   def _read_turn_plan(self, frame):
     """Observe OP turn planning; no planner output ever reaches CAN."""
@@ -106,7 +109,7 @@ class CarController:
     self.steer_rate_limited = new_steer != apply_steer and apply_steer != 0
     self.steer_rate_limited &= not CS.out.steeringPressed
 
-    if frame % CarControllerParams.STEER_STEP == 0:
+    if not self.bench_only and frame % CarControllerParams.STEER_STEP == 0:
       steer_req = (enabled or self.stock_ldw) and CS.lkas_latch
       can_sends.append(
         create_can_steer_command(
@@ -167,6 +170,11 @@ class CarController:
     # and stock HUD 0x274 remain entirely OEM-owned by the dedicated Panda
     # forwarding hook. No OP curve brake, no synthetic lead, no ACC speed
     # target, no pump override, no active brake magnitude scaling.
+    if self.bench_only:
+      # Independent host-side lock; do not report a steering command as sent.
+      assert not can_sends
+      apply_steer = 0
+      self.steer_rate_limited = False
     self.last_steer = apply_steer
     new_actuators = actuators.copy()
     new_actuators.steer = apply_steer / steer_max_interp

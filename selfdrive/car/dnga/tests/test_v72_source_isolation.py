@@ -1,4 +1,4 @@
-"""V7.2 model 29 is bench-locked and cannot replace active V7.1 model 28."""
+"""V7.2 selects model 29 for bench-only use with both TX locks intact."""
 from pathlib import Path
 import re
 import unittest
@@ -20,11 +20,14 @@ class V72SourceIsolationTests(unittest.TestCase):
     self.assertIn("{SAFETY_DNGA_V72, &dnga_v72_hooks}", SAFETY)
     self.assertIn('{SAFETY_DNGA_STOCK, &dnga_stock_hooks}', SAFETY)
 
-  def test_v72_not_selected_by_running_interface(self):
-    self.assertIn("CarParams.SafetyModel.dngaStock", IFACE)
-    self.assertNotIn("CarParams.SafetyModel.dngaV72", IFACE)
+  def test_v72_selected_by_bench_interface(self):
+    self.assertIn("get_safety_config(car.CarParams.SafetyModel.dngaV72)", IFACE)
+    self.assertNotIn("get_safety_config(car.CarParams.SafetyModel.dngaStock)", IFACE)
     self.assertIn("ret.openpilotLongitudinalControl = False", IFACE)
     self.assertIn("ret.steerRatio = 17.0", IFACE)
+    self.assertIn("self.bench_only = mode == car.CarParams.SafetyModel.dngaV72", CTRL)
+    self.assertIn("if not self.bench_only and frame % CarControllerParams.STEER_STEP == 0:", CTRL)
+    self.assertIn("assert not can_sends", CTRL)
     self.assertIn("SafetyModel.dngaStock", CTRL)
 
   def test_v72_tx_unconditionally_locked(self):

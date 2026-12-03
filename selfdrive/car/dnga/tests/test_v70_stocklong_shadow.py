@@ -80,7 +80,7 @@ class SingleOwnerSourceContractTests(unittest.TestCase):
 
   def test_interface_factory_longitudinal(self):
     self.assertIn("ret.openpilotLongitudinalControl = False", self.interface)
-    self.assertIn("CarParams.SafetyModel.dngaStock", self.interface)
+    self.assertIn("CarParams.SafetyModel.dngaV72", self.interface)
 
   def test_safety_unique_id_consistent(self):
     self.assertIn("dngaStock @28;", self.capnp)

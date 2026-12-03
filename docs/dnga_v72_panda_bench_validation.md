@@ -2,9 +2,9 @@
 
 **Status: OFFLINE SOURCE PROTOTYPE. NOT ROAD-QUALIFIED. DO NOT FLASH OR DRIVE THIS MODE.**
 
-Base: `V7.1-R1`, keeping its original `dngaStock=28` mode,
+Base: `V7.1-R1`, retaining the original `dngaStock=28` registration,
 `openpilotLongitudinalControl=False`, factory ACC and
-steering-ratio `17.0` unchanged.
+steering-ratio `17.0`. V7.2 now selects model 29 for isolated bench use.
 
 ## Summary
 
@@ -15,8 +15,9 @@ malformed/unchecked steering messages and no driver-pedal override.
 This V7.2 branch introduces a **separate safety model**:
 - `SAFETY_DNGA_V72=29`, `cereal.CarParams.SafetyModel.dngaV72@29`.
 - Header `panda/board/safety/safety_dnga_v72.h`.
-- Original model `dngaStock=28` retained **unchanged** and still
-  selected by `selfdrive/car/dnga/interface.py`.
+- Original model `dngaStock=28` retained **unchanged**, but the V7.2
+  interface selects `dngaV72=29`. CarController suppresses all host CAN
+  in model 29 and reports zero applied steering. The Panda TX lock remains independent.
 - V7.2 model 29 starts with `controls_allowed=false`, never sets it
   true, and **its TX hook always returns 0 for every host command**.
   This includes OP steering 0x1D0 and longitudinal 0x271/0x273.

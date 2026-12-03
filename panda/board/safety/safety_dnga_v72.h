@@ -1,8 +1,8 @@
 // DNGA HEV V7.2: BENCH-ONLY safety prototype, NOT an actuation release.
 //
 // Design intent: replace the permissive V7.0 dngaStock hook with a separately
-// registered, fail-closed prototype. The requested "V7.2" branch does NOT
-// select this mode in CarInterface, and TX is unconditionally denied below.
+// registered, fail-closed prototype. V7.2 selects this mode for bench
+// validation only, and TX is unconditionally denied below.
 //
 // Reproducing Toyota camera ACC 0x271 / 0x273 / 0x274 unchanged is essential.
 // While actuation is locked, *factory steering* 0x1D0 is also forwarded.

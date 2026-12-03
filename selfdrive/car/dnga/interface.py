@@ -63,7 +63,8 @@ class CarInterface(CarInterfaceBase):
   def get_params(candidate, fingerprint=gen_empty_fingerprint(), car_fw=[]):
     ret = CarInterfaceBase.get_std_params(candidate, fingerprint)
     ret.carName = "dnga"
-    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.dngaStock)]
+    # V7.2 bench-only: firmware denies every host TX, including steering.
+    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.dngaV72)]
     ret.safetyConfigs[0].safetyParam = 1
     ret.transmissionType = car.CarParams.TransmissionType.automatic
     ret.radarOffCan = True
@@ -80,8 +81,8 @@ class CarInterface(CarInterfaceBase):
 
     ret.enableGasInterceptor = False  # no physical gas interceptor
 
-    # V7: Toyota camera is the sole longitudinal owner. OP retains lateral.
-    # Dedicated Panda model 28 blocks OP 0x271/0x273/0x274 transmission.
+    # V7.2 bench: Toyota camera owns both longitudinal and steering.
+    # Model 29 rejects all host CAN transmission.
     ret.openpilotLongitudinalControl = False
 
     # CarState owns the software ACC MAIN/SET/RES latch and publishes the exact
