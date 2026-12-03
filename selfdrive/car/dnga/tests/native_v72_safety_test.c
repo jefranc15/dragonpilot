@@ -64,6 +64,7 @@ static bool addr_safety_check(CANPacket_t *m,const addr_checks *checks,
 }
 
 #include "panda/board/safety/safety_dnga_v72.h"
+#include "panda/board/safety/safety_dnga_v6_stocklong_bench.h"
 
 static int failed = 0;
 static int count = 0;
@@ -201,6 +202,29 @@ int main(void) {
   set_dummy_fresh_inputs();
   check("driver torque RX disarms",dnga_v72_hooks.rx(&driver)==1 && !controls_allowed);
 
+  dnga_v6_stocklong_bench_hooks.init(0);
+  check("V6-derived mode initializes disarmed", !controls_allowed);
+  CANPacket_t wheel=msg(0x1A0U,0,8);
+  wheel.data[2]=1U;
+  check("V6-derived wheel-speed observation", dnga_v6_stocklong_bench_hooks.rx(&wheel)==1 &&
+    dnga_v6_stocklong_wheelspeed_known && dnga_v6_stocklong_wheelspeed_raw==1U);
+  wheel.len=2;
+  dnga_v6_stocklong_bench_hooks.rx(&wheel);
+  check("truncated wheel-speed invalidates observation", !dnga_v6_stocklong_wheelspeed_known);
+  wheel.len=8; wheel.bus=1;
+  dnga_v6_stocklong_bench_hooks.rx(&wheel);
+  check("wrong bus cannot establish wheel-speed observation", !dnga_v6_stocklong_wheelspeed_known);
+  check("wheel-speed observation never authorizes controls", !controls_allowed);
+  const uint32_t v6_addrs[]={464U,625U,627U,628U};
+  for (unsigned int i=0; i<sizeof(v6_addrs)/sizeof(v6_addrs[0]); i++) {
+    CANPacket_t m=msg(v6_addrs[i],0,8);
+    check("V6 host allowlist not inherited",dnga_v6_stocklong_bench_hooks.tx(&m)==0);
+    m.bus=2;
+    check("V6 camera blocklist not inherited",dnga_v6_stocklong_bench_hooks.fwd(2,&m)==0);
+  }
+  check("V6-derived mode LIN denied",dnga_v6_stocklong_bench_hooks.tx_lin(0,NULL,0)==0);
+  check("V6-derived mode reverse forwarding",dnga_v6_stocklong_bench_hooks.fwd(0,&wheel)==2);
+  check("V6-derived mode bus1 not forwarded",dnga_v6_stocklong_bench_hooks.fwd(1,&wheel)==-1);
   printf("V72_NATIVE_TESTS=%d FAILURES=%d TX_LOCKED=YES\n",count,failed);
   return failed==0?0:1;
 }

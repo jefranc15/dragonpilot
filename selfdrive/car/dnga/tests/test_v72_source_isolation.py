@@ -58,6 +58,16 @@ class V72SourceIsolationTests(unittest.TestCase):
     self.assertIn("skip_tx_hook || safety_tx_hook(to_push) > 0", body)
     self.assertNotIn("safety_tx_hook(to_push) != 0", body)
 
+  def test_v6_derived_mode_is_separate_and_locked(self):
+    self.assertIn("dngaV6StocklongBench @30;", CAR)
+    self.assertIn("#define SAFETY_DNGA_V6_STOCKLONG_BENCH 30U", SAFETY)
+    self.assertIn("{SAFETY_DNGA_V6_STOCKLONG_BENCH, &dnga_v6_stocklong_bench_hooks}", SAFETY)
+    self.assertNotIn("SafetyModel.dngaV6StocklongBench", IFACE)
+    candidate = (ROOT / "panda/board/safety/safety_dnga_v6_stocklong_bench.h").read_text()
+    self.assertIn(".tx = dnga_v72_tx_hook", candidate)
+    self.assertIn(".fwd = dnga_v72_fwd_hook", candidate)
+    self.assertNotIn("controls_allowed = true", candidate)
+
   def test_v72_provisional_not_road_certified(self):
     self.assertIn("BENCH-ONLY", V72)
     self.assertIn("controls_allowed = false;", V72)

@@ -559,6 +559,7 @@ struct CarParams {
     volvoEUCD @27;
     dngaStock @28;  # DNGA factory ACC owner, OP steering only; requires matching Panda firmware
     dngaV72 @29;  # BENCH ONLY: all OP host TX denied, factory camera fully forwarded
+    dngaV6StocklongBench @30;  # BENCH ONLY: V6-derived read-only wheel-speed observation
   }
 
   enum SteerControlType {
