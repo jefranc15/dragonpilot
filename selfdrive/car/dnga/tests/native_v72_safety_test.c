@@ -139,6 +139,17 @@ int main(void) {
   check("powertrain to camera forwards",dnga_v72_hooks.fwd(0,&s)==2);
   check("unconnected bus not forwarded",dnga_v72_hooks.fwd(1,&s)==-1);
   check("LIN TX blocked",dnga_v72_hooks.tx_lin(0,NULL,0)==0);
+  // BukaPilot staging's host allowlist is not the stock-ACC ownership policy.
+  // Check every address from that list: host TX remains denied and original
+  // camera traffic remains forwarded in the V7.2 bench configuration.
+  const uint32_t buka_addrs[] = {464U,628U,625U,627U,519U,520U,2015U};
+  for (unsigned int i=0; i<sizeof(buka_addrs)/sizeof(buka_addrs[0]); i++) {
+    CANPacket_t candidate=msg(buka_addrs[i],0,(buka_addrs[i]==519U || buka_addrs[i]==520U)?6:8);
+    check("BukaPilot allowlist address cannot unlock V7.2 host TX",dnga_v72_hooks.tx(&candidate)==0);
+    candidate.bus=2;
+    check("camera traffic not statically blocked by BukaPilot allowlist",dnga_v72_hooks.fwd(2,&candidate)==0);
+  }
+
 
   // Isolated candidate policy: tests cannot unlock actual TX.
   set_dummy_fresh_inputs();
