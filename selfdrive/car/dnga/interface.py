@@ -65,7 +65,7 @@ class CarInterface(CarInterfaceBase):
   def get_params(candidate, fingerprint=gen_empty_fingerprint(), car_fw=[]):
     ret = CarInterfaceBase.get_std_params(candidate, fingerprint)
     ret.carName = "dnga"
-    # V7.2 bench-only: firmware denies every host TX, including steering.
+    # Model 28 prototype: factory longitudinal/HUD forwarding, host steering only.
     ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.dngaStock)]
     ret.safetyConfigs[0].safetyParam = 1
     ret.transmissionType = car.CarParams.TransmissionType.automatic
@@ -83,8 +83,7 @@ class CarInterface(CarInterfaceBase):
 
     ret.enableGasInterceptor = False  # no physical gas interceptor
 
-    # V7.2 bench: Toyota camera owns both longitudinal and steering.
-    # Model 29 rejects all host CAN transmission.
+    # Factory camera owns longitudinal control; no host ACC/braking output.
     ret.openpilotLongitudinalControl = False
 
     # CarState owns the software ACC MAIN/SET/RES latch and publishes the exact
@@ -130,6 +129,8 @@ class CarInterface(CarInterfaceBase):
   def _update_raw_can(self, can_strings):
     """Observe bus-1 hybrid feedback and validated bus-2 camera requests."""
     self.CS.current_interface_frame = self.frame
+    # RX update clock also advances before controlsd starts calling apply().
+    self.CS.r3_rx_tick = getattr(self.CS, "r3_rx_tick", 0) + 1
     if not hasattr(self.CS, "hybrid_feedback_rx_frame_275"):
       initialize_hybrid_feedback_state(self.CS)
 
@@ -166,6 +167,7 @@ class CarInterface(CarInterfaceBase):
               hud = observe_factory_hud(msg.dat)
               self.CS.r2_factory_hud = hud
               self.CS.r2_factory_hud_rx_frame = self.frame if hud is not None else -1000000
+              self.CS.r3_hud_tick = self.CS.r3_rx_tick if hud is not None else -1000000
 
             elif msg.src == 2 and msg.address == 0x271:
               transition = observe_brake_transition(msg.dat)
@@ -195,6 +197,7 @@ class CarInterface(CarInterfaceBase):
                 self.CS.stock_acc_request_is_decel = False
                 self.CS.stock_acc_cmd = 0.0
                 self.CS.stock_acc_request_rx_frame = -1000000
+                self.CS.r3_acc_tick = -1000000
               else:
                 enabled, lead, is_accel, is_decel, acc_cmd_kph = decoded
                 self.CS.stock_acc_request_enabled = enabled
@@ -205,6 +208,7 @@ class CarInterface(CarInterfaceBase):
                 # DBC SET_SPEED at bit 7|8@0+ maps to the first byte.
                 self.CS.stock_acc_set_speed = int(msg.dat[0])
                 self.CS.stock_acc_request_rx_frame = self.frame
+                self.CS.r3_acc_tick = self.CS.r3_rx_tick
       except Exception:
         pass
 
@@ -216,6 +220,11 @@ class CarInterface(CarInterfaceBase):
     self.cp.update_strings(can_strings)
 
     ret = self.CS.update(self.cp)
+    sync = self.CS.r3_lkas_sync
+    status = (sync.initialized, sync.local_latch, self.CS.lkas_latch, sync.reason)
+    if status != getattr(self, "r3_last_lkas_status", None):
+      cloudlog.info("V72_R3_LKAS_SYNC initialized=%d local_latch=%d effective_latch=%d reason=%s", *status)
+      self.r3_last_lkas_status = status
     ret.canValid = self.cp.can_valid
     ret.steeringRateLimited = self.CC.steer_rate_limited if self.CC is not None else False
     ret.steeringRateLimited &= self.CS.lkas_rdy
