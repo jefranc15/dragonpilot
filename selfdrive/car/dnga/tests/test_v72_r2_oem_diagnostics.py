@@ -1,13 +1,29 @@
 """Read-only diagnostics regressions. Synthetic data; no Panda or ECU."""
+import importlib.util
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[4]
-sys.path.insert(0, str(ROOT))
-from selfdrive.car.dnga.oem_diagnostics import (
-  observe_brake_transition, observe_factory_hud, fresh_hud, lateral_observation,
-)
+# Load the exact archived revision, not an installed selfdrive package.
+DNGA = Path(__file__).resolve().parents[1]
+
+
+def load_local(name, filename):
+  spec = importlib.util.spec_from_file_location(name, DNGA / filename)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+decoder = load_local("r2_test_stock_acc_decode", "stock_acc_decode.py")
+with patch.dict(sys.modules, {"selfdrive.car.dnga.stock_acc_decode": decoder}):
+  diagnostics = load_local("r2_test_oem_diagnostics", "oem_diagnostics.py")
+
+observe_brake_transition = diagnostics.observe_brake_transition
+observe_factory_hud = diagnostics.observe_factory_hud
+fresh_hud = diagnostics.fresh_hud
+lateral_observation = diagnostics.lateral_observation
 
 
 def fixture(addr, seven_bytes):
