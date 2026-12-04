@@ -7,7 +7,7 @@ bus (decimal), data (hexadecimal payload). Source is recorded camera bus 2;
 candidate, if supplied, is an independently recorded offline candidate trace.
 Without a candidate, compare an in-memory identity copy of the recorded trace.
 No CAN, Panda, cereal, actuator, or controller imports. No wire output.
-The inherited V6.0 runtime is unchanged and is NOT this experiment.
+The V6.1 branch is read-only; this CSV audit remains a separate offline test.
 """
 import argparse
 import csv
