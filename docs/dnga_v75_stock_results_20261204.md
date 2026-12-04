@@ -41,6 +41,17 @@ There were 50 observed braking-exit edges (including 0x20). Of these, 44 had com
 
 Raw longitudinalPlan source counts from the limited decoder: cruise=15963, lead0=6670, lead1=157, turn=5. This corrects the interpretation of the zero turn-source *shadow diagnostic* count: a few turn records may be present between logged shadow snapshots, but curve coverage remains insufficient. Confirm these counts natively before relying on them.
 
+## Native replay confirmation — December 5, 2026
+
+The user executed the native cereal replay on the OnePlus 3T while the active source checkout remained V7.2-R3 (bfbe2bc). The supplied terminal output reports seven passing synthetic audit tests. The two uploaded JSON outputs were independently aggregated and compared against the preliminary results above.
+
+- native_results.json SHA256: d18be9fed0228e8e240ddb3df5132a700d4c196987182403f14e7737bffb4393
+- shadow_results.json SHA256: 12b2f6a4a79e3c34a5e60e78558d4f49060ef077fcb84b968c90363bcfcd113b
+
+Native replay confirms all eight selected CAN frame counts, zero recorded checksum failures, 50 release edges, 44 complete continuous no-pedal release windows, 18,935 enabled ACC frames, 22 simultaneous mode-bit observations, both 0x20 observations, and all four planner-source counts above. There are 113,018 carState samples and 390 near-standstill samples. Of 50 release edges, 49 windows completed (44 no-pedal, 5 with pedal input) and one was incomplete. The no-pedal window peak-acceleration median is 0.169693 m/s², 90th percentile (linear interpolation) 0.530153 m/s², maximum 0.905231 m/s²; peak RPM maximum is 3318. These are sample descriptors, not safety limits. The 1255 recorded shadow observations and weakening totals also match.
+
+The five turn-source planner samples all occur in segment 2026-12-04--13-58-03--35; this is not five independent curve events. Both 0x20 release windows contain recorded pedal input within the following two seconds; this does not establish the initiating cause. No host longitudinal/HUD sendcan entries were counted for the three selected IDs. Native replay confirms the selected audit metrics, not simulated vehicle response or correctness of all possible schema fields. The native report explicitly states hil_executed=false and road_authorized=false.
+
 ## Remaining gates
 
-Native cereal replay on the matching checkout, additional representative curve and stop/go coverage, comparison against historical V6 traces with compatible windows, independent safety verification, disconnected simulator/HIL testing, and qualified verification of physical ECU/actuator semantics remain outstanding. Successful checksums, audit tests and observed lateral performance do not establish independent steering or longitudinal safety. No live longitudinal controller is introduced or authorized by this report.
+Additional representative curve and stop/go coverage, comparison against historical V6 traces with compatible windows, independent safety verification, disconnected simulator/HIL testing, and qualified verification of physical ECU/actuator semantics remain outstanding. Successful checksums, audit tests and observed lateral performance do not establish independent steering or longitudinal safety. No live longitudinal controller is introduced or authorized by this report.
