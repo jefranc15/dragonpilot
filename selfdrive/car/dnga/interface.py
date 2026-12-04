@@ -208,6 +208,13 @@ class CarInterface(CarInterfaceBase):
 
     events = self.create_common_events(ret)
 
+    # R1: an explicitly disabled lateral latch must never coexist with OP
+    # engagement. Retain factory cruise state and the existing steering gate.
+    # This is an inhibit only: no synthetic pcmEnable or automatic reengage.
+    if not self.CS.lkas_latch:
+      events.add(car.CarEvent.EventName.lkasDisabled)
+      events.add(car.CarEvent.EventName.buttonCancel)
+
     ret.events = events.to_msg()
     self.CS.out = ret.as_reader()
     return self.CS.out
