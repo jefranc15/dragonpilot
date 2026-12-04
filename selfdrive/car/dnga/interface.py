@@ -10,6 +10,8 @@ from selfdrive.car import (
 from selfdrive.car.interfaces import CarInterfaceBase
 from selfdrive.car.dnga.values import CAR
 from selfdrive.car.dnga.stock_acc_decode import dnga_rx_checksum_valid, decode_stock_acc_cmd_273
+from selfdrive.car.dnga.oem_diagnostics import observe_brake_transition, observe_factory_hud
+from selfdrive.swaglog import cloudlog
 from selfdrive.car.dnga.dnga_hybrid_feedback import (
   apply_hybrid_feedback_frame,
   initialize_hybrid_feedback_state,
@@ -160,7 +162,19 @@ class CarInterface(CarInterfaceBase):
               # Read-only hybrid feedback retained for rlog analysis only.
               apply_hybrid_feedback_frame(self.CS, self.frame, msg.address, msg.dat)
 
+            elif msg.src == 2 and msg.address == 0x274:
+              hud = observe_factory_hud(msg.dat)
+              self.CS.r2_factory_hud = hud
+              self.CS.r2_factory_hud_rx_frame = self.frame if hud is not None else -1000000
+
             elif msg.src == 2 and msg.address == 0x271:
+              transition = observe_brake_transition(msg.dat)
+              if transition is not None:
+                # Do not let the previous active brake observation masquerade
+                # as a fresh recognized request in the shadow controller.
+                # No alteration of the factory message or cruise state.
+                self.CS.stock_acc_brake_rx_frame = -1000000
+                cloudlog.info("V72_R2_BRAKE_TRANSITION frame=%d %s (RX ONLY)", self.frame, transition)
               decoded = decode_stock_acc_brake_271(msg.dat)
               if decoded is not None:
                 state, pump, magnitude, decel = decoded
