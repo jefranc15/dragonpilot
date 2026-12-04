@@ -5,6 +5,7 @@ from common.numpy_fast import mean, clip
 from selfdrive.config import Conversions as CV
 from selfdrive.car.interfaces import CarStateBase
 from selfdrive.car.dnga.values import DBC, ACC_CAR, HUD_MULTIPLIER
+from selfdrive.car.dnga.lkas_startup_sync import LkasStartupSync
 from time import time
 
 SEC_HOLD_TO_STEP_SPEED = 0.6
@@ -36,9 +37,9 @@ class CarState(CarStateBase):
 
     self.stock_lkc_off = True
     self.stock_fcw_off = True
-    self.lkas_rdy = True
-    self.lkas_latch = True
-    self.lkas_btn_rising_edge_seen = False
+    self.lkas_rdy = False
+    self.lkas_latch = False  # effective inhibit; no assumed startup permission
+    self.r3_lkas_sync = LkasStartupSync()
     self.stock_acc_engaged = False
     self.stock_acc_cmd = 0
     self.stock_brake_mag = 0
@@ -155,13 +156,17 @@ class CarState(CarStateBase):
 
   def _update_buttons(self, cp, ret, v_ego_cluster):
     """Update LKAS, gap selection, and the ACC MAIN/SET/RES latches."""
-    if bool(cp.vl["BUTTONS"]["LKC_BTN"]):
-      if not self.lkas_btn_rising_edge_seen:
-        self.lkas_btn_rising_edge_seen = True
-
-    if self.lkas_btn_rising_edge_seen and not bool(cp.vl["BUTTONS"]["LKC_BTN"]):
-      self.lkas_latch = not self.lkas_latch
-      self.lkas_btn_rising_edge_seen = False
+    # Synchronize only from validated camera observations before a new ACC
+    # engagement. Keep the factory cruise state and existing R1 events intact.
+    hud = getattr(self, "r2_factory_hud", None)
+    self.lkas_latch = self.r3_lkas_sync.update(
+      getattr(self, "r3_rx_tick", 0),
+      getattr(self, "r3_hud_tick", -1000000),
+      hud.get("lkas_set") if hud is not None else None,
+      getattr(self, "r3_acc_tick", -1000000),
+      getattr(self, "stock_acc_request_enabled", None),
+      bool(cp.vl["BUTTONS"]["LKC_BTN"]),
+    )
 
     # ACC_MAIN is a momentary pulse. Toggle a persistent software latch
     # on its rising edge. Do not read availability back from 0x273 because
