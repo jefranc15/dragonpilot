@@ -13,6 +13,7 @@ from selfdrive.car.dnga.dngacan import create_can_steer_command
 from selfdrive.car.dnga.stock_long_shadow import StockBrakeShadow
 from selfdrive.car.dnga.oem_follow_shadow import OEMFollowShadow, CameraSnapshot, TurnSnapshot
 from selfdrive.car.dnga.values import DBC, CarControllerParams
+from selfdrive.car.dnga.oem_diagnostics import fresh_hud, lateral_observation
 
 try:
   from selfdrive.swaglog import cloudlog
@@ -52,6 +53,7 @@ class CarController:
     self.stock_brake_shadow = StockBrakeShadow()
     self.oem_follow_shadow = OEMFollowShadow()
     self.last_shadow_mode = ""
+    self.r2_last_lateral_status = None
     self.turn_plan = TurnSnapshot()
     self.turn_plan_receive_count = 0
     self.turn_plan_error_count = 0
@@ -109,6 +111,7 @@ class CarController:
     self.steer_rate_limited = new_steer != apply_steer and apply_steer != 0
     self.steer_rate_limited &= not CS.out.steeringPressed
 
+    steer_req = None  # no host steering frame this cycle unless assigned below
     if not self.bench_only and frame % CarControllerParams.STEER_STEP == 0:
       steer_req = (enabled or self.stock_ldw) and CS.lkas_latch
       can_sends.append(
@@ -117,6 +120,18 @@ class CarController:
           frame // CarControllerParams.STEER_STEP % 16
         )
       )
+
+    # Report what the existing encoder is asked to transmit, separately from
+    # the controller's actuator feedback. This never changes torque or CAN.
+    if cloudlog is not None and frame % CarControllerParams.STEER_STEP == 0:
+      status = (bool(enabled), bool(active), bool(CS.lkas_latch), steer_req)
+      if frame % 100 == 0 or status != self.r2_last_lateral_status:
+        hud = fresh_hud(getattr(CS, "r2_factory_hud", None),
+                        getattr(CS, "r2_factory_hud_rx_frame", -1000000), frame)
+        diag = lateral_observation(enabled, active, CS.lkas_latch, steer_req,
+                                   apply_steer, left_line, right_line, hud)
+        cloudlog.info("V72_R2_LATERAL_HUD frame=%d %s (HOST INTENT ONLY)", frame, diag)
+      self.r2_last_lateral_status = status
 
     # Observe the OEM camera request; never feed the proposal to the ECU.
     if frame % CarControllerParams.ACC_STEP == 0:
