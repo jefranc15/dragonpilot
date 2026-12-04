@@ -9,6 +9,8 @@ from selfdrive.car import (
 )
 from selfdrive.car.interfaces import CarInterfaceBase
 from selfdrive.car.dnga.values import CAR
+from selfdrive.car.dnga.carcontroller import observed_stock_values
+from selfdrive.swaglog import cloudlog
 from selfdrive.car.dnga.dnga_hybrid_feedback import (
   apply_hybrid_feedback_frame,
   initialize_hybrid_feedback_state,
@@ -89,8 +91,9 @@ class CarInterface(CarInterfaceBase):
   def get_params(candidate, fingerprint=gen_empty_fingerprint(), car_fw=[]):
     ret = CarInterfaceBase.get_std_params(candidate, fingerprint)
     ret.carName = "dnga"
-    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.toyota)]
-    ret.safetyConfigs[0].safetyParam = 1
+    # V6.1 is a disconnected-bench observation experiment, not a live relay.
+    ret.dashcamOnly = True
+    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.noOutput)]
     ret.transmissionType = car.CarParams.TransmissionType.automatic
     ret.radarOffCan = True
     ret.enableApgs = False
@@ -106,8 +109,8 @@ class CarInterface(CarInterfaceBase):
 
     ret.enableGasInterceptor = False  # no physical gas interceptor
 
-    # Software longitudinal control owns the accelerator and brake commands.
-    ret.openpilotLongitudinalControl = True
+    # Stock longitudinal intent is observed only; no host actuation.
+    ret.openpilotLongitudinalControl = False
 
     # CarState owns the software ACC MAIN/SET/RES latch and publishes the exact
     # set speed shown on the cluster. Treat that software cruise state as the
@@ -135,8 +138,7 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalActuatorDelayLowerBound = 0.40
       ret.longitudinalActuatorDelayUpperBound = 0.50
     else:
-      ret.dashcamOnly = True
-      ret.safetyModel = car.CarParams.SafetyModel.noOutput
+      raise ValueError("V6.1 observation supports the DNGA Yaris Cross HEV only")
 
     ret.minEnableSpeed = -1
     ret.steerActuatorDelay = 0.30
@@ -191,7 +193,9 @@ class CarInterface(CarInterfaceBase):
                 self.CS.stock_acc_brake_pump = pump
                 self.CS.stock_brake_mag = magnitude
                 self.CS.stock_acc_brake_decel = decel
-                self.CS.stock_acc_brake_rx_frame = self.frame
+                self.CS.stock_acc_brake_rx_frame = self.CS.v61_rx_tick
+              else:
+                self.CS.stock_acc_brake_rx_frame = -1000000
 
             elif msg.src == 2 and msg.address == 0x273:
               decoded = decode_stock_acc_cmd_273(msg.dat)
@@ -202,14 +206,21 @@ class CarInterface(CarInterfaceBase):
                 self.CS.stock_acc_request_is_accel = is_accel
                 self.CS.stock_acc_request_is_decel = is_decel
                 self.CS.stock_acc_cmd = acc_cmd_kph
-                self.CS.stock_acc_request_rx_frame = self.frame
+                self.CS.stock_acc_request_rx_frame = self.CS.v61_rx_tick
+              else:
+                self.CS.stock_acc_request_rx_frame = -1000000
       except Exception:
         pass
 
   def update(self, c, can_strings, dragonconf):
     self.dragonconf = dragonconf
 
+    # apply() is not called by read-only controlsd; use a receive-side tick.
+    self.CS.v61_rx_tick = getattr(self.CS, "v61_rx_tick", 0) + 1
     self._update_raw_can(can_strings)
+    self.CS.v61_oem_observation = observed_stock_values(self.CS, self.CS.v61_rx_tick)
+    if self.CS.v61_rx_tick % 100 == 0:
+      cloudlog.info("V61_OEM_OBSERVATION %s (NOT TRANSMITTED)", self.CS.v61_oem_observation)
 
     self.cp.update_strings(can_strings)
 
