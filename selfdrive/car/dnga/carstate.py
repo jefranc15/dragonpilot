@@ -138,7 +138,6 @@ class CarState(CarStateBase):
         # Genuine camera SET_SPEED; not OP's virtual set speed.
         self.cruise_speed = float(getattr(self, "stock_acc_set_speed", 0)) * CV.KPH_TO_MS
         ret.cruiseState.speed = self.cruise_speed
-        ret.cruiseState.speedCluster = self.cruise_speed
       ret.cruiseState.standstill = bool(ret.standstill)
 
     ret.leftBlinker = bool(cp.vl["METER_CLUSTER"]["LEFT_SIGNAL"])
