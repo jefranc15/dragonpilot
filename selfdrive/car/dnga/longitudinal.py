@@ -401,7 +401,13 @@ class LongitudinalController(BaseLongitudinalController):
                     -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
       self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
       if command.brake_state == BrakeState.BRAKING or brake.release_pump:
-        command.speed = max(0.0, CS.out.vEgo - self.r2_gap_kph / 3.6)
+        # Moving READY release must not transmit the residual braking gap.
+        # Keep internal gap decay unchanged for a possible brake reentry.
+        moving_release = (brake.release_pump and not brake.hydraulic and
+                          not brake.sng_release and command.brake_state == BrakeState.READY and
+                          frame < self.r2_release_until_frame)
+        command.speed = (float(CS.out.vEgo) if moving_release else
+                         max(0.0, CS.out.vEgo - self.r2_gap_kph / 3.6))
         command.is_accel = False
         command.is_decel = True
     else:
