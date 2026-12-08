@@ -4,28 +4,47 @@
 // Openpilot may transmit only 0x1D0 steering. No braking strength
 // modifications or synthetic leads are permitted.
 //
-// Single deliberate exception to "forward OEM messages unchanged":
-// HUD 0x274 is forwarded with only the HOLD_WARNING bit (byte 2, bit 2,
-// DBC start bit 18) cleared, and its checksum (byte 7) recomputed. Every
-// other bit of 0x274 and every other OEM message is untouched. This is
-// needed because the camera is not the one applying steering, so it would
-// otherwise keep requesting hands on the wheel. Openpilot driver monitoring
-// is responsible for driver attention while this warning is masked.
+// Deliberate exceptions to "forward OEM messages unchanged", all confined
+// to HUD 0x274:
+//   - HOLD_WARNING (byte 2 bit 2, DBC start bit 18) — single-beep hold
+//     warning.
+//   - Undocumented byte 3 bit 3 (DBC bit 27) and byte 4 bit 6 (DBC bit 38) —
+//     observed to set together ~3s before the camera clears LKAS_SET/
+//     LKAS_ENGAGED; believed to drive the "2-beep"/continuous-beep
+//     escalation.
+// All three are cleared and the checksum (byte 7) is recomputed. Every
+// other bit of 0x274, and every other OEM message, is untouched.
 //
-// LKAS_SET and LKAS_ENGAGED (0x274 byte2 bit3 / byte3 bit6) are deliberately
+// LKAS_SET and LKAS_ENGAGED (byte 2 bit 3 / byte 3 bit 6) are deliberately
 // NOT masked. Those bits reflect the camera's live LKAS-availability
 // decision and feed both the dash and openpilot's own CAN ingestion through
 // this same packet; masking them would misrepresent camera state to
 // openpilot itself, not just to the driver.
+//
+// This masking is cosmetic/audible only: it does not change whatever
+// internal condition the camera is tracking to decide hands are off, and
+// does not prevent LKAS_SET/LKAS_ENGAGED from clearing on their own.
+// Openpilot driver monitoring is responsible for driver attention
+// regardless of what reaches the stock HUD.
 //
 // WARNING: bench/HIL validation required for the vehicle-specific safety
 // envelope, steering torque limits and OEM camera forwarding. This safety
 // hook deliberately cannot transmit longitudinal requests.
 
 #define DNGA_HUD_ADDR            0x274U
+#define DNGA_HUD_CHECKSUM_BYTE   7U
+
+// byte 2
 #define DNGA_HOLD_WARNING_BYTE   2U
 #define DNGA_HOLD_WARNING_MASK   (1U << 2)  // DBC HOLD_WARNING: 18|1@0+
-#define DNGA_HUD_CHECKSUM_BYTE   7U
+
+// byte 3: LKAS_ENGAGED (0x40, untouched) + undocumented bit 27 (0x08)
+#define DNGA_B3_MASK_BYTE        3U
+#define DNGA_B3_UNDOC_MASK       (1U << 3)  // DBC bit 27, unnamed — part of the 2-beep escalation
+
+// byte 4: lane-detect bits (untouched) + undocumented bit 38 (0x40)
+#define DNGA_B4_MASK_BYTE        4U
+#define DNGA_B4_UNDOC_MASK       (1U << 6)  // DBC bit 38, unnamed — part of the 2-beep escalation
 
 static uint8_t dnga_hud_checksum(const CANPacket_t *p) {
   // Toyota-style: addr bytes + length + data[0..6], truncated to 8 bits.
@@ -62,11 +81,27 @@ static int dnga_stock_fwd_hook(int bus_num, CANPacket_t *to_fwd) {
       return -1;
     }
 
-    // Forward HUD 0x274 with only HOLD_WARNING masked. Frames that don't
-    // have the bit set pass through byte-for-byte unchanged.
+    // Forward HUD 0x274 with HOLD_WARNING and the two undocumented
+    // escalation bits masked. LKAS_SET and LKAS_ENGAGED pass through
+    // unchanged. Frames with none of the masked bits set pass through
+    // byte-for-byte unchanged.
     if ((addr == (int)DNGA_HUD_ADDR) && (to_fwd->data_len_code == 8U)) {
+      bool touched = false;
+
       if ((to_fwd->data[DNGA_HOLD_WARNING_BYTE] & DNGA_HOLD_WARNING_MASK) != 0U) {
         to_fwd->data[DNGA_HOLD_WARNING_BYTE] &= (uint8_t)~DNGA_HOLD_WARNING_MASK;
+        touched = true;
+      }
+      if ((to_fwd->data[DNGA_B3_MASK_BYTE] & DNGA_B3_UNDOC_MASK) != 0U) {
+        to_fwd->data[DNGA_B3_MASK_BYTE] &= (uint8_t)~DNGA_B3_UNDOC_MASK;
+        touched = true;
+      }
+      if ((to_fwd->data[DNGA_B4_MASK_BYTE] & DNGA_B4_UNDOC_MASK) != 0U) {
+        to_fwd->data[DNGA_B4_MASK_BYTE] &= (uint8_t)~DNGA_B4_UNDOC_MASK;
+        touched = true;
+      }
+
+      if (touched) {
         to_fwd->data[DNGA_HUD_CHECKSUM_BYTE] = dnga_hud_checksum(to_fwd);
       }
     }
