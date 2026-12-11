@@ -10,6 +10,8 @@ from selfdrive.car.dnga.dngacan import (
 from selfdrive.car.dnga.dnga_hybrid_feedback import hybrid_brake_feedback_state, hybrid_feedback_snapshot
 from selfdrive.car.dnga.longitudinal import LongitudinalController, R2_MOVING_MIN_SPEED
 from selfdrive.car.dnga.values import BrakeState, DBC, CarControllerParams
+from selfdrive.car.dnga.stock_release_observer import compare as compare_stock_release
+from selfdrive.swaglog import cloudlog
 
 try:
   from common.features import Features
@@ -88,6 +90,11 @@ class CarController:
       self.longitudinal.handoff_ready_counter = 0
       self.longitudinal.kinematic_ready_counter = 0
 
+    # Disabled commands already carry the base controller's explicit disabled
+    # framing. Do not replace their target with vEgo in the release interlock.
+    if not command.enabled:
+      return command
+
     if hydraulic or release_pump:
       command.is_accel = False
       command.is_decel = True
@@ -141,6 +148,17 @@ class CarController:
     command = self.longitudinal.update(enabled, CS, frame, actuators.accel, pcm_cancel_cmd, lead)
     if command is not None:
       command = self._apply_brake_propulsion_interlock(command, CS, frame)
+      if frame % 20 == 0:
+        # Diagnostic failures must not affect the existing command path.
+        try:
+          comparison = compare_stock_release(
+            frame, getattr(CS, 'v61_camera_brake', None),
+            getattr(CS, 'v61_camera_acc', None), command,
+            hybrid_brake_feedback_state(hybrid_feedback_snapshot(CS, frame)),
+            float(CS.out.vEgo), getattr(CS, 'engine_rpm_raw_037', None))
+          cloudlog.info('V61_STOCK_RELEASE_OBS %s', comparison)
+        except Exception:
+          pass
       can_sends.append(
         dnga_create_accel_command(
           self.packer,
