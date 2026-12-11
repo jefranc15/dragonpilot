@@ -1,0 +1,7 @@
+# V6.1 stock-informed runtime defensive revision
+Base: aa94bc407328dfa36c553145cd48fc7619fcfe03. This branch adds live observation logging and preserves the explicit disabled command at the final interlock. It does not implement new stock-controlled braking or propulsion authority, nor change the existing moving brake-release strategy. No deployment or vehicle validation is claimed.
+  
+- The interface records separate last-received decoded camera samples; rejected samples invalidate the diagnostic observation immediately. The original control-facing fields remain unchanged.
+- The controller logs V61_STOCK_RELEASE_OBS at most 5 Hz after its existing interlock. Camera and OP tuples contain request fields, not ECU acknowledgement. The camera brake tuple is (state, pump, magnitude, decel); camera ACC tuple is (enabled, lead, accel, decel, requested speed kph). OP tuple is (enabled, accel, decel, brake state, pump, magnitude, requested speed m/s). RPM is the most recently stored raw-derived value, without independent freshness checking. The 15-frame diagnostic age is not a validated control criterion.
+- Disabled commands retain the upstream framing rather than receiving a new vEgo target from the final interlock. Existing feedback bookkeeping remains in place. Active-command policy, lateral tuning, magnitude scaling, SNG and Panda remain unchanged.
+- Six isolated observer unit tests passed locally. Integration, firmware and vehicle testing not performed. No engine-rev fix is established.
