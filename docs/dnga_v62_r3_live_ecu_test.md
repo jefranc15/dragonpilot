@@ -39,11 +39,11 @@ Export summaries after collecting the route:
 ```sh
 cd /data/openpilot
 python3 selfdrive/car/dnga/tests/export_v62_ecu_feedback.py \
-  /data/media/0/realdata/<route-directory> \
+  /data/media/0/realdata/<route-id>--* \
   --out /data/v62_r3_ecu_feedback.jsonl
 ```
 
-Keep and review both the route's `rlog.bz2` files and the exported JSONL. A useful comparison needs normal entry, sustained normal braking, release, a driver cancel/override, and at least one no-brake cruise interval. Do not deliberately create an urgent closing event to test software.
+The shell glob should select every segment directory from only the new test route. Keep and review both those `rlog.bz2` files and the exported JSONL. A useful comparison needs normal entry, sustained normal braking, release, a driver cancel/override, and at least one no-brake cruise interval. Do not deliberately create an urgent closing event to test software.
 
 ## Source checks
 
