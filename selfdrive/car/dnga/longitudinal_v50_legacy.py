@@ -218,6 +218,11 @@ class LongitudinalController:
     self.plan_lead_accel = 0.0
     self.plan_turn_speed = 0.0
     self.plan_has_lead = False
+    # Retain the native 17-point speed trajectory for the V6.2 0x273
+    # reference experiment.  The active controller validates its shape and
+    # values before use; the inherited V5/V6 hydraulic policy does not consume
+    # this tuple.
+    self.plan_speeds = ()
     self.plan_frame = -1000000
     self.lead0_status = False
     self.lead0_drel = 0.0
@@ -311,6 +316,10 @@ class LongitudinalController:
           self.plan_source = normalize_plan_source(getattr(long_plan, "longitudinalPlanSource", ""))
           self.plan_has_lead = bool(getattr(long_plan, "hasLead", False))
           self.plan_turn_speed = float(getattr(long_plan, "visionTurnSpeed", 0.0))
+          try:
+            self.plan_speeds = tuple(float(value) for value in getattr(long_plan, "speeds", ()))
+          except Exception:
+            self.plan_speeds = ()
           plan_accels = getattr(long_plan, "accels", [])
           if len(plan_accels) > 0:
             self.plan_accel = float(plan_accels[0])

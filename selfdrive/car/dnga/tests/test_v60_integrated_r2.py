@@ -433,6 +433,122 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertAlmostEqual((self.cs.out.vEgo-second.speed)*3.6,
                            2*self.module.R2_GAP_STEP_UP_KPH, places=5)
 
+  def test_v62_reference_interpolates_at_hev_actuator_horizon(self):
+    speeds = tuple(20.0 - t for t in self.module.V62_R3_PLAN_TIMES)
+    reference = self.module.v62_r3_plan_reference_mps(speeds)
+    self.assertAlmostEqual(reference,
+                           20.0 - self.module.V62_R3_TARGET_HORIZON_S,
+                           places=6)
+
+  def test_v62_normal_braking_caps_planner_reference_at_vego(self):
+    # A planner trajectory above ego must not become a propulsion request on a
+    # BRAKING frame. It yields a neutral 0x273 speed while 0x271 remains active.
+    self.ctrl.plan_speeds = (21.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.tick(5)
+    cmd = self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    self.assertAlmostEqual(cmd.speed, self.cs.out.vEgo)
+    self.assertEqual(self.ctrl.v62_phase, "BRAKING")
+    self.assertTrue(self.ctrl.v62_active_cycle)
+    self.assertEqual(self.ctrl.v62_reference_reason,
+                     "planner_normal_bounded_by_v60")
+    self.assertFalse(cmd.is_accel)
+    self.assertTrue(cmd.is_decel)
+
+  def test_v62_planner_gap_uses_existing_v60_slew_and_ceiling(self):
+    self.ctrl.plan_speeds = (19.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.tick(5)
+    cmd = self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    self.assertAlmostEqual((self.cs.out.vEgo - cmd.speed) * 3.6,
+                           self.module.R2_GAP_STEP_UP_KPH, places=6)
+    self.assertGreater(self.ctrl.v62_planner_gap_kph,
+                       self.ctrl.v62_applied_gap_kph)
+    self.assertLessEqual(self.ctrl.v62_applied_gap_kph,
+                         self.ctrl.v62_legacy_gap_kph)
+
+  def test_v62_urgent_braking_preserves_v60_reference(self):
+    self.ctrl.plan_speeds = (25.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.lead.urgent = True
+    self.plan.brake = .60
+    self.plan.accel = -.60
+    self.tick(5, pid=-.60)
+    cmd = self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    self.assertLess(cmd.speed, self.cs.out.vEgo)
+    self.assertFalse(self.ctrl.v62_active_cycle)
+    self.assertEqual(self.ctrl.v62_reference_reason, "urgent_v60_reference")
+
+  def test_v62_release_holds_last_absolute_normal_target_during_surge(self):
+    self.ctrl.plan_speeds = (19.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.tick(5)
+    braking = self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    held_target = braking.speed
+    self.ctrl.r2_moving = False
+    self.ctrl.r2_release_until_frame = 100
+    self.cs.out.vEgo = 21.0
+    release = self.ctrl._build_command(
+      self.cs, 10, self.session, self.plan, self.lead,
+      BrakeRequest(False, True, False, state=0x01), None)
+    self.assertAlmostEqual(release.speed, held_target)
+    self.assertEqual(self.ctrl.v62_phase, "RELEASE")
+    self.assertEqual(self.ctrl.v62_reference_reason,
+                     "hold_last_normal_reference")
+    self.assertFalse(release.is_accel)
+    self.assertTrue(release.is_decel)
+
+  def test_v62_release_absolute_hold_stays_inside_v60_max_gap(self):
+    self.ctrl.plan_speeds = (19.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.tick(5)
+    self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    self.ctrl.r2_moving = False
+    self.ctrl.r2_release_until_frame = 100
+    self.cs.out.vEgo = 40.0
+    release = self.ctrl._build_command(
+      self.cs, 10, self.session, self.plan, self.lead,
+      BrakeRequest(False, True, False, state=0x01), None)
+    self.assertAlmostEqual((self.cs.out.vEgo - release.speed) * 3.6,
+                           self.module.R2_TARGET_GAP_MAX_KPH, places=6)
+    self.assertFalse(release.is_accel)
+    self.assertTrue(release.is_decel)
+
+  def test_v62_invalid_plan_shape_falls_back_to_v60(self):
+    self.ctrl.plan_speeds = (19.0, 18.0, 17.0)
+    self.ctrl.plan_frame = 5
+    self.tick(5)
+    cmd = self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    self.assertLess(cmd.speed, self.cs.out.vEgo)
+    self.assertFalse(self.ctrl.v62_active_cycle)
+    self.assertEqual(self.ctrl.v62_reference_reason,
+                     "invalid_plan_v60_fallback")
+
+  def test_v62_plan_older_than_recorded_replay_window_falls_back(self):
+    self.ctrl.plan_speeds = (21.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.tick(20)
+    cmd = self.ctrl._build_command(
+      self.cs, 20, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    self.assertLess(cmd.speed, self.cs.out.vEgo)
+    self.assertEqual(self.ctrl.v62_plan_age_frames, 15)
+    self.assertFalse(self.ctrl.v62_active_cycle)
+    self.assertEqual(self.ctrl.v62_reference_reason,
+                     "stale_plan_v60_fallback")
+
   def test_r2_never_changes_the_v50_sng_braking_domain(self):
     self.cs.out.vEgo = 4.0
     self.ctrl.apply_brake = .30
@@ -710,7 +826,10 @@ class V60V50ScalingTests(unittest.TestCase):
 
   def test_one_controller_and_interlock_are_kept(self):
     src = CONTROLLER.read_text()
+    interface_src = (ROOT / "interface.py").read_text()
     self.assertIn("self.longitudinal = LongitudinalController()", src)
+    self.assertNotIn("vehicle controller disabled", src)
+    self.assertIn("ret.openpilotLongitudinalControl = True", interface_src)
     self.assertNotIn("V6_R2_ACTIVE_CAN", src)
     self.assertNotIn("V50LongitudinalController()", src)
     self.assertNotIn("R2LongitudinalController()", src)

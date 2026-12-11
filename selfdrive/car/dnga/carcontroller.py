@@ -1,3 +1,5 @@
+import json
+
 from common.numpy_fast import clip, interp
 from opendbc.can.packer import CANPacker
 from selfdrive.car import make_can_msg
@@ -8,7 +10,11 @@ from selfdrive.car.dnga.dngacan import (
   dnga_create_hud,
 )
 from selfdrive.car.dnga.dnga_hybrid_feedback import hybrid_brake_feedback_state, hybrid_feedback_snapshot
-from selfdrive.car.dnga.longitudinal import LongitudinalController, R2_MOVING_MIN_SPEED
+from selfdrive.car.dnga.longitudinal import (
+  LongitudinalController,
+  R2_MOVING_MIN_SPEED,
+  V62_R3_TARGET_HORIZON_S,
+)
 from selfdrive.car.dnga.values import BrakeState, DBC, CarControllerParams
 from selfdrive.car.dnga.stock_release_observer import compare as compare_stock_release
 from selfdrive.swaglog import cloudlog
@@ -46,7 +52,6 @@ def apply_dnga_steer_torque_limits(apply_torque, apply_torque_last, driver_torqu
 
 class CarController:
   def __init__(self, dbc_name, CP, VM):
-    raise RuntimeError('V6.2-R3 offline review only: vehicle controller disabled')
     self.last_steer = 0
     self.steer_rate_limited = False
     self.params = CarControllerParams(CP)
@@ -55,6 +60,8 @@ class CarController:
     self.need_clear_engine = f.has("ClearCode")
     self.stock_ldw = False
     self.longitudinal = LongitudinalController()
+    self.v62_last_log_signature = None
+    self.v62_log_error_reported = False
 
   def _apply_brake_propulsion_interlock(self, command, CS, frame):
     """Final physical-brake acceleration veto for the selected controller.
@@ -150,69 +157,117 @@ class CarController:
     if command is not None:
       # Diagnostic snapshot only; never feed these values back into control.
       before_interlock = None
-      if frame % 20 == 0:
-        try:
-          before_interlock = (bool(command.enabled), bool(command.is_accel),
-                              bool(command.is_decel), int(command.brake_state),
-                              float(command.pump), int(command.magnitude),
-                              float(command.speed))
-        except Exception:
-          pass
+      try:
+        before_interlock = (bool(command.enabled), bool(command.is_accel),
+                            bool(command.is_decel), int(command.brake_state),
+                            float(command.pump), int(command.magnitude),
+                            float(command.speed))
+      except Exception:
+        pass
       command = self._apply_brake_propulsion_interlock(command, CS, frame)
-      if frame % 20 == 0:
+
+      accel_can = dnga_create_accel_command(
+        self.packer,
+        CS.cruise_speed,
+        CS.out.cruiseState.available,
+        command.enabled,
+        command.lead,
+        command.speed,
+        command.is_accel,
+        command.is_decel,
+        CS.op_distance_val,
+      )
+      brake_can = dnga_create_brake_command(
+        self.packer, command.brake_state, command.pump, command.magnitude,
+        frame // CarControllerParams.ACC_STEP % 8,
+      )
+      hud_can = dnga_create_hud(
+        self.packer,
+        CS.out.cruiseState.available and CS.lkas_latch,
+        enabled,
+        left_line,
+        right_line,
+        self.stock_ldw,
+        CS.stock_fcw,
+        CS.stock_aeb,
+        CS.stock_adas_frontDepartureHUD,
+        CS.stock_lkc_off,
+        CS.stock_fcw_off,
+      )
+      can_sends.extend((accel_can, brake_can, hud_can))
+
+      log_signature = (
+        getattr(self.longitudinal, 'v62_phase', None),
+        int(command.brake_state),
+        round(float(command.pump), 2),
+        bool(command.is_accel),
+        bool(command.is_decel),
+      )
+      # Raw CAN remains in the rlog at native frequency. Keep the joined
+      # controller/feedback summary at 5 Hz plus state transitions. This gives
+      # four periodic observations inside the 0.8 s release window without
+      # overwhelming logMessage storage.
+      log_due = frame % 20 == 0 or log_signature != self.v62_last_log_signature
+      self.v62_last_log_signature = log_signature
+      if log_due:
         # Diagnostic failures must not affect the existing command path.
         try:
+          feedback_snapshot = hybrid_feedback_snapshot(CS, frame)
+          feedback_state = hybrid_brake_feedback_state(feedback_snapshot)
+          rpm_age = frame - int(getattr(CS, 'engine_rpm_rx_frame_037', -1000000))
+          gas_age = frame - int(getattr(CS, 'gas_rx_frame_277', -1000000))
+          rpm_fresh = 0 <= rpm_age <= 25
+          gas_fresh = 0 <= gas_age <= 25
+          rpm = getattr(CS, 'engine_rpm_raw_037', None) if rpm_fresh else None
           comparison = compare_stock_release(
             frame, getattr(CS, 'v61_camera_brake', None),
             getattr(CS, 'v61_camera_acc', None), command,
-            hybrid_brake_feedback_state(hybrid_feedback_snapshot(CS, frame)),
-            float(CS.out.vEgo), getattr(CS, 'engine_rpm_raw_037', None))
+            feedback_state, float(CS.out.vEgo), rpm)
           comparison.update({
-            'diagnostic_schema': 2,
+            'diagnostic_schema': 3,
+            'candidate': 'V6.2-R3-live-ecu-test',
             'before_interlock': before_interlock,
             'actuator_accel_request_mps2': float(actuators.accel),
             'a_ego_mps2': float(CS.out.aEgo),
             'r2_phase': getattr(self.longitudinal, 'r2_authority', None),
+            'v62_phase': getattr(self.longitudinal, 'v62_phase', None),
+            'v62_reference_reason': getattr(self.longitudinal, 'v62_reference_reason', None),
+            'v62_target_horizon_s': V62_R3_TARGET_HORIZON_S,
+            'v62_plan_reference_mps': getattr(self.longitudinal, 'v62_plan_reference_mps', None),
+            'v62_command_reference_mps': getattr(self.longitudinal, 'v62_command_reference_mps', None),
+            'v62_release_reference_mps': getattr(self.longitudinal, 'v62_release_reference_mps', None),
+            'v62_planner_gap_kph': getattr(self.longitudinal, 'v62_planner_gap_kph', None),
+            'v62_legacy_gap_kph': getattr(self.longitudinal, 'v62_legacy_gap_kph', None),
+            'v62_applied_gap_kph': getattr(self.longitudinal, 'v62_applied_gap_kph', None),
+            'v62_active_cycle': bool(getattr(self.longitudinal, 'v62_active_cycle', False)),
+            'plan_source': getattr(self.longitudinal, 'plan_source', None),
+            'plan_age_frames': getattr(self.longitudinal, 'v62_plan_age_frames', None),
+            'plan_speed_count': len(getattr(self.longitudinal, 'plan_speeds', ())),
+            'apply_brake_normalized': float(getattr(self.longitudinal, 'apply_brake', 0.0)),
             'handoff_pending': bool(self.longitudinal.handoff_pending),
-            'hybrid_feedback': hybrid_feedback_snapshot(CS, frame),
-            'rpm_freshness_verified': False,
+            'hybrid_feedback': feedback_snapshot,
+            'rpm_age_frames': rpm_age,
+            'rpm_fresh': rpm_fresh,
+            'gas_raw_277': int(getattr(CS, 'gas_raw_277', 0)) if gas_fresh else None,
+            'gas_age_frames': gas_age,
+            'gas_fresh': gas_fresh,
+            'driver_brake_pressed': bool(CS.out.brakePressed),
+            'driver_gas_pressed': bool(CS.out.gasPressed),
+            'cruise_set_speed_mps': float(CS.cruise_speed),
+            'sent_0x273_hex': bytes(accel_can[2]).hex(),
+            'sent_0x271_hex': bytes(brake_can[2]).hex(),
           })
-          cloudlog.info('V61_STOCK_RELEASE_OBS %s', comparison)
-        except Exception:
-          pass
-      can_sends.append(
-        dnga_create_accel_command(
-          self.packer,
-          CS.cruise_speed,
-          CS.out.cruiseState.available,
-          command.enabled,
-          command.lead,
-          command.speed,
-          command.is_accel,
-          command.is_decel,
-          CS.op_distance_val,
-        )
-      )
-      can_sends.append(
-        dnga_create_brake_command(
-          self.packer, command.brake_state, command.pump, command.magnitude, frame // CarControllerParams.ACC_STEP % 8
-        )
-      )
-      can_sends.append(
-        dnga_create_hud(
-          self.packer,
-          CS.out.cruiseState.available and CS.lkas_latch,
-          enabled,
-          left_line,
-          right_line,
-          self.stock_ldw,
-          CS.stock_fcw,
-          CS.stock_aeb,
-          CS.stock_adas_frontDepartureHUD,
-          CS.stock_lkc_off,
-          CS.stock_fcw_off,
-        )
-      )
+          cloudlog.info(
+            'V62_R3_ECU_FEEDBACK %s',
+            json.dumps(comparison, sort_keys=True, separators=(',', ':')),
+          )
+        except Exception as exc:
+          if not self.v62_log_error_reported:
+            self.v62_log_error_reported = True
+            try:
+              cloudlog.warning('V62_R3_ECU_FEEDBACK_ERROR %r', exc)
+            except Exception:
+              pass
     self.last_steer = apply_steer
     new_actuators = actuators.copy()
     new_actuators.steer = apply_steer / steer_max_interp

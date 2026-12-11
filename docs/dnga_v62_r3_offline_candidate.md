@@ -1,7 +1,7 @@
-# V6.2 R3 offline design review — NOT FOR VEHICLE USE
+# V6.2 R3 offline design review — historical base
 
-Base: V6.2-D1 runtime diagnostics. This branch is deliberately non-operational on a vehicle. It sets openpilotLongitudinalControl false and refuses CarController construction. This is not a validated stock longitudinal mode. Do not boot this branch on a vehicle or flash Panda from it.
+Commits `171826f3` and `0f450f5d` were deliberately non-operational: they set `openpilotLongitudinalControl` false and refused `CarController` construction. The review modules did not generate an actuator command or select a lookahead.
 
-The native longitudinal_v62_review module is a dimensionless, non-transmitting reference model for READY preparation, independent BRAKING reference tracking and RELEASE recovery after abstract completion and valid feedback. It does not compute an actual ACC_CMD, brake magnitude, motor torque, CAN packet, or physical ECU release criterion. It is not imported by the runtime controller. The inherited controller logic is unchanged and blocked. No physical ECU validation has been performed.
+The follow-on `V6.2-R3-live-ecu-test` worktree integrates a bounded normal-braking reference and runtime feedback logging into the inherited V6.0 controller. See `docs/dnga_v62_r3_live_ecu_test.md`. The original review modules remain non-transmitting and are retained as offline evidence.
 
-Synthetic tests exercise reference selection, missing data, disengagement and release conditions. They do not establish actual braking performance or vehicle safety. Developer review must define and validate the real actuator semantics separately.
+Neither the historical offline tests nor the new source regressions establish actual ECU acceptance, braking performance, regenerative allocation, or vehicle safety.

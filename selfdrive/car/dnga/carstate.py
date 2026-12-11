@@ -54,9 +54,11 @@ class CarState(CarStateBase):
 
     # Real accelerator pedal found on raw CAN: bus 1, addr 0x277, bytes 1-2 big endian
     self.gas_raw_277 = 0
+    self.gas_rx_frame_277 = -1000000
 
     # Scanner-validated engine RPM: bus 1, addr 0x037, bytes 3-4 big endian.
     self.engine_rpm_raw_037 = 0
+    self.engine_rpm_rx_frame_037 = -1000000
 
   def update(self, cp):
     ret = car.CarState.new_message()

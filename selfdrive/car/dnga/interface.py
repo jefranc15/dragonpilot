@@ -106,8 +106,9 @@ class CarInterface(CarInterfaceBase):
 
     ret.enableGasInterceptor = False  # no physical gas interceptor
 
-    # Offline review branch: this is not a stock-ACC or driving configuration.
-    ret.openpilotLongitudinalControl = False
+    # V6.2-R3 live ECU-feedback candidate uses the inherited V6.0 OP
+    # longitudinal controller with a bounded normal-braking 0x273 reference.
+    ret.openpilotLongitudinalControl = True
 
     # CarState owns the software ACC MAIN/SET/RES latch and publishes the exact
     # set speed shown on the cluster. Treat that software cruise state as the
@@ -166,12 +167,14 @@ class CarInterface(CarInterfaceBase):
               dat = bytes(msg.dat)
               if len(dat) >= 3:
                 self.CS.gas_raw_277 = int.from_bytes(dat[1:3], "big")
+                self.CS.gas_rx_frame_277 = self.frame
 
             elif msg.src == 1 and msg.address == 0x037:
               dat = bytes(msg.dat)
               if len(dat) >= 5:
                 rpm_raw = int.from_bytes(dat[3:5], "big")
                 self.CS.engine_rpm_raw_037 = decode_engine_rpm_037(rpm_raw)
+                self.CS.engine_rpm_rx_frame_037 = self.frame
 
             elif msg.src == 1 and msg.address in (
               0x08C,
