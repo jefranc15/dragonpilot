@@ -106,8 +106,8 @@ class CarInterface(CarInterfaceBase):
 
     ret.enableGasInterceptor = False  # no physical gas interceptor
 
-    # Software longitudinal control owns the accelerator and brake commands.
-    ret.openpilotLongitudinalControl = True
+    # Offline review branch: this is not a stock-ACC or driving configuration.
+    ret.openpilotLongitudinalControl = False
 
     # CarState owns the software ACC MAIN/SET/RES latch and publishes the exact
     # set speed shown on the cluster. Treat that software cruise state as the

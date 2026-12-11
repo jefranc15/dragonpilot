@@ -46,6 +46,7 @@ def apply_dnga_steer_torque_limits(apply_torque, apply_torque_last, driver_torqu
 
 class CarController:
   def __init__(self, dbc_name, CP, VM):
+    raise RuntimeError('V6.2-R3 offline review only: vehicle controller disabled')
     self.last_steer = 0
     self.steer_rate_limited = False
     self.params = CarControllerParams(CP)
