@@ -185,6 +185,8 @@ class CarInterface(CarInterfaceBase):
 
             elif msg.src == 2 and msg.address == 0x271:
               decoded = decode_stock_acc_brake_271(msg.dat)
+              # Separate observation: invalidate on rejected frames without changing legacy authority.
+              self.CS.v61_camera_brake = (self.frame, decoded)
               if decoded is not None:
                 state, pump, magnitude, decel = decoded
                 self.CS.stock_acc_brake_state = state
@@ -195,6 +197,7 @@ class CarInterface(CarInterfaceBase):
 
             elif msg.src == 2 and msg.address == 0x273:
               decoded = decode_stock_acc_cmd_273(msg.dat)
+              self.CS.v61_camera_acc = (self.frame, decoded)
               if decoded is not None:
                 enabled, lead, is_accel, is_decel, acc_cmd_kph = decoded
                 self.CS.stock_acc_request_enabled = enabled
