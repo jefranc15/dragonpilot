@@ -147,6 +147,16 @@ class CarController:
       )
     command = self.longitudinal.update(enabled, CS, frame, actuators.accel, pcm_cancel_cmd, lead)
     if command is not None:
+      # Diagnostic snapshot only; never feed these values back into control.
+      before_interlock = None
+      if frame % 20 == 0:
+        try:
+          before_interlock = (bool(command.enabled), bool(command.is_accel),
+                              bool(command.is_decel), int(command.brake_state),
+                              float(command.pump), int(command.magnitude),
+                              float(command.speed))
+        except Exception:
+          pass
       command = self._apply_brake_propulsion_interlock(command, CS, frame)
       if frame % 20 == 0:
         # Diagnostic failures must not affect the existing command path.
@@ -156,6 +166,16 @@ class CarController:
             getattr(CS, 'v61_camera_acc', None), command,
             hybrid_brake_feedback_state(hybrid_feedback_snapshot(CS, frame)),
             float(CS.out.vEgo), getattr(CS, 'engine_rpm_raw_037', None))
+          comparison.update({
+            'diagnostic_schema': 2,
+            'before_interlock': before_interlock,
+            'actuator_accel_request_mps2': float(actuators.accel),
+            'a_ego_mps2': float(CS.out.aEgo),
+            'r2_phase': getattr(self.longitudinal, 'r2_authority', None),
+            'handoff_pending': bool(self.longitudinal.handoff_pending),
+            'hybrid_feedback': hybrid_feedback_snapshot(CS, frame),
+            'rpm_freshness_verified': False,
+          })
           cloudlog.info('V61_STOCK_RELEASE_OBS %s', comparison)
         except Exception:
           pass
