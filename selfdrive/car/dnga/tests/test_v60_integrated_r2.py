@@ -420,56 +420,101 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertFalse(cmd.is_accel)
     self.assertTrue(cmd.is_decel)
 
-  def test_native_command_target_slews_toward_gentle_stock_fit(self):
+  def test_native_command_target_preloads_stock_requested_gap_at_entry(self):
     self.tick(5)
     req = BrakeRequest(True, False, False, state=0x21)
     first = self.ctrl._build_command(
       self.cs, 5, self.session, self.plan, self.lead, req, None)
-    self.assertAlmostEqual((self.cs.out.vEgo-first.speed)*3.6,
-                           self.module.R2_GAP_STEP_UP_KPH, places=5)
+    first_gap = (self.cs.out.vEgo - first.speed) * 3.6
+    self.assertAlmostEqual(first_gap, self.ctrl.v62_stock_gap_kph, places=5)
+    self.assertGreater(first_gap, self.ctrl.v62_legacy_gap_kph)
     self.tick(10)
     second = self.ctrl._build_command(
       self.cs, 10, self.session, self.plan, self.lead, req, None)
-    self.assertAlmostEqual((self.cs.out.vEgo-second.speed)*3.6,
-                           2*self.module.R2_GAP_STEP_UP_KPH, places=5)
+    self.assertLessEqual(second.speed, first.speed)
 
   def test_v62_reference_interpolates_at_hev_actuator_horizon(self):
-    speeds = tuple(20.0 - t for t in self.module.V62_R3_PLAN_TIMES)
-    reference = self.module.v62_r3_plan_reference_mps(speeds)
+    speeds = tuple(20.0 - t for t in self.module.V62_PLAN_TIMES)
+    reference = self.module.v62_plan_reference_mps(speeds)
     self.assertAlmostEqual(reference,
-                           20.0 - self.module.V62_R3_TARGET_HORIZON_S,
+                           20.0 - self.module.V62_TARGET_HORIZON_S,
                            places=6)
 
-  def test_v62_normal_braking_caps_planner_reference_at_vego(self):
-    # A planner trajectory above ego must not become a propulsion request on a
-    # BRAKING frame. It yields a neutral 0x273 speed while 0x271 remains active.
+  def test_v62_planner_above_ego_is_diagnostic_and_cannot_neutralize_braking(self):
+    # The recorded 0.45 s point is retained for diagnostics, but the supplied
+    # replay showed that using it as a gap would neutralize most BRAKING frames.
     self.ctrl.plan_speeds = (21.0,) * 17
     self.ctrl.plan_frame = 5
-    self.tick(5)
+    req = self.tick(5)
+    self.assertTrue(req.hydraulic)
+    self.assertAlmostEqual(self.ctrl.apply_brake, .08)
     cmd = self.ctrl._build_command(
       self.cs, 5, self.session, self.plan, self.lead,
       BrakeRequest(True, False, False, state=0x21), None)
-    self.assertAlmostEqual(cmd.speed, self.cs.out.vEgo)
+    self.assertLess(cmd.speed, self.cs.out.vEgo)
     self.assertEqual(self.ctrl.v62_phase, "BRAKING")
     self.assertTrue(self.ctrl.v62_active_cycle)
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "planner_normal_bounded_by_v60")
+                     "stock_demand_gap_v60_floor")
+    self.assertEqual(self.ctrl.v62_planner_gap_kph, 0.0)
+    self.assertGreaterEqual(self.ctrl.v62_applied_gap_kph,
+                            self.ctrl.v62_legacy_gap_kph)
     self.assertFalse(cmd.is_accel)
     self.assertTrue(cmd.is_decel)
 
-  def test_v62_planner_gap_uses_existing_v60_slew_and_ceiling(self):
+  def test_v62_planner_gap_is_logged_but_stock_demand_gap_owns_command(self):
     self.ctrl.plan_speeds = (19.0,) * 17
     self.ctrl.plan_frame = 5
     self.tick(5)
     cmd = self.ctrl._build_command(
       self.cs, 5, self.session, self.plan, self.lead,
       BrakeRequest(True, False, False, state=0x21), None)
+    self.assertGreater(self.ctrl.v62_planner_gap_kph, 0.0)
+    self.assertAlmostEqual(self.ctrl.v62_applied_gap_kph,
+                           self.ctrl.v62_stock_gap_kph, places=6)
+    self.assertGreaterEqual(self.ctrl.v62_applied_gap_kph,
+                            self.ctrl.v62_legacy_gap_kph)
+
+  def test_v62_ready_preparation_is_bounded_and_does_not_create_hydraulic_brake(self):
+    self.ctrl.plan_speeds = (20.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.plan.brake = .01
+    self.plan.accel = -.01
+    self.plan.lead_lookahead_brake = 0.0
+    req = self.tick(5, pid=-.01)
+    self.assertFalse(req.hydraulic)
+    self.assertTrue(self.ctrl.v62_ready_prepare_active)
+    cmd = self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead, req, None)
+    self.assertEqual(self.ctrl.v62_phase, "READY")
+    self.assertEqual(self.ctrl.v62_reference_reason, "stock_ready_prepare")
     self.assertAlmostEqual((self.cs.out.vEgo - cmd.speed) * 3.6,
                            self.module.R2_GAP_STEP_UP_KPH, places=6)
-    self.assertGreater(self.ctrl.v62_planner_gap_kph,
-                       self.ctrl.v62_applied_gap_kph)
-    self.assertLessEqual(self.ctrl.v62_applied_gap_kph,
-                         self.ctrl.v62_legacy_gap_kph)
+    self.assertTrue(cmd.is_accel)
+    self.assertFalse(cmd.is_decel)
+
+  def test_v62_ready_preparation_requires_valid_recorded_plan_schema(self):
+    self.ctrl.plan_speeds = (20.0, 19.9)
+    self.ctrl.plan_frame = 5
+    self.plan.brake = .01
+    self.plan.accel = -.01
+    self.plan.lead_lookahead_brake = 0.0
+    req = self.tick(5, pid=-.01)
+    self.assertFalse(req.hydraulic)
+    self.assertFalse(self.ctrl.v62_ready_prepare_active)
+    cmd = self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead, req, None)
+    self.assertAlmostEqual(cmd.speed, self.cs.out.vEgo)
+
+  def test_v62_ready_preparation_rejects_subthreshold_noise(self):
+    self.ctrl.plan_speeds = (20.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.plan.brake = .005
+    self.plan.accel = -.005
+    self.plan.lead_lookahead_brake = 0.0
+    req = self.tick(5, pid=-.005)
+    self.assertFalse(req.hydraulic)
+    self.assertFalse(self.ctrl.v62_ready_prepare_active)
 
   def test_v62_urgent_braking_preserves_v60_reference(self):
     self.ctrl.plan_speeds = (25.0,) * 17
@@ -484,6 +529,40 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertLess(cmd.speed, self.cs.out.vEgo)
     self.assertFalse(self.ctrl.v62_active_cycle)
     self.assertEqual(self.ctrl.v62_reference_reason, "urgent_v60_reference")
+
+  def test_v62_normal_target_cannot_recover_upward_while_0x271_is_braking(self):
+    self.ctrl.plan_speeds = (19.0,) * 17
+    self.ctrl.plan_frame = 5
+    self.tick(5)
+    first = self.ctrl._build_command(
+      self.cs, 5, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    self.plan.brake = .03
+    self.plan.accel = -.03
+    self.plan.lead_lookahead_brake = 0.0
+    self.cs.out.vEgo = 20.2
+    self.tick(10, pid=-.03)
+    second = self.ctrl._build_command(
+      self.cs, 10, self.session, self.plan, self.lead,
+      BrakeRequest(True, False, False, state=0x21), None)
+    self.assertLessEqual(second.speed, first.speed)
+    self.assertTrue(self.ctrl.v62_reference_clamped)
+    self.assertLessEqual((self.cs.out.vEgo - second.speed) * 3.6,
+                         self.module.R2_TARGET_GAP_MAX_KPH)
+
+  def test_v62_new_cycle_does_not_reuse_expired_release_reference(self):
+    self.ctrl.v62_active_cycle = True
+    self.ctrl.v62_cycle_reference_mps = 5.0
+    self.ctrl.v62_release_reference_mps = 5.0
+    self.ctrl.r2_release_until_frame = 10
+    self.ctrl.r2_moving = False
+    self.ctrl.brake_active = False
+    req = self.tick(15)
+    self.assertTrue(req.hydraulic)
+    cmd = self.ctrl._build_command(
+      self.cs, 15, self.session, self.plan, self.lead, req, None)
+    self.assertGreater(cmd.speed, 15.0)
+    self.assertTrue(self.ctrl.v62_active_cycle)
 
   def test_v62_release_holds_last_absolute_normal_target_during_surge(self):
     self.ctrl.plan_speeds = (19.0,) * 17
@@ -502,7 +581,7 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertAlmostEqual(release.speed, held_target)
     self.assertEqual(self.ctrl.v62_phase, "RELEASE")
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "hold_last_normal_reference")
+                     "hold_coordinated_absolute_reference")
     self.assertFalse(release.is_accel)
     self.assertTrue(release.is_decel)
 
@@ -524,7 +603,7 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertFalse(release.is_accel)
     self.assertTrue(release.is_decel)
 
-  def test_v62_invalid_plan_shape_falls_back_to_v60(self):
+  def test_v62_invalid_plan_shape_is_diagnostic_only_during_braking(self):
     self.ctrl.plan_speeds = (19.0, 18.0, 17.0)
     self.ctrl.plan_frame = 5
     self.tick(5)
@@ -532,11 +611,12 @@ class V60V50ScalingTests(unittest.TestCase):
       self.cs, 5, self.session, self.plan, self.lead,
       BrakeRequest(True, False, False, state=0x21), None)
     self.assertLess(cmd.speed, self.cs.out.vEgo)
-    self.assertFalse(self.ctrl.v62_active_cycle)
+    self.assertTrue(self.ctrl.v62_active_cycle)
+    self.assertIsNone(self.ctrl.v62_plan_reference_mps)
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "invalid_plan_v60_fallback")
+                     "stock_demand_gap_v60_floor")
 
-  def test_v62_plan_older_than_recorded_replay_window_falls_back(self):
+  def test_v62_old_plan_point_is_diagnostic_only_during_braking(self):
     self.ctrl.plan_speeds = (21.0,) * 17
     self.ctrl.plan_frame = 5
     self.tick(20)
@@ -545,9 +625,10 @@ class V60V50ScalingTests(unittest.TestCase):
       BrakeRequest(True, False, False, state=0x21), None)
     self.assertLess(cmd.speed, self.cs.out.vEgo)
     self.assertEqual(self.ctrl.v62_plan_age_frames, 15)
-    self.assertFalse(self.ctrl.v62_active_cycle)
+    self.assertTrue(self.ctrl.v62_active_cycle)
+    self.assertIsNone(self.ctrl.v62_plan_reference_mps)
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "stale_plan_v60_fallback")
+                     "stock_demand_gap_v60_floor")
 
   def test_r2_never_changes_the_v50_sng_braking_domain(self):
     self.cs.out.vEgo = 4.0
@@ -705,8 +786,12 @@ class V60V50ScalingTests(unittest.TestCase):
     self.plan.brake = 0.25
     self.plan.accel = -0.25
     self.lead.relevant = False
+    self.ctrl.plan_speeds = (18.0,) * 17
+    self.ctrl.plan_frame = 5
     self.assertFalse(self.tick(5).hydraulic)
+    self.assertFalse(self.ctrl.v62_ready_prepare_active)
     self.assertFalse(self.tick(10).hydraulic)
+    self.assertTrue(self.ctrl.v62_ready_prepare_active)
     self.assertTrue(self.tick(15).hydraulic)
 
   def test_curve_source_flicker_resets_entry_confirmation(self):

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Export V6.2-R3 joined controller/ECU observations from one or more rlogs.
+"""Export V6.2-R4 joined controller/ECU observations from one or more rlogs.
 
 The full-rate sent/received CAN remains in each rlog.  This exporter extracts
-the compact V62_R3_ECU_FEEDBACK JSON summaries emitted by CarController and
+the compact V62_R4_ECU_FEEDBACK JSON summaries emitted by CarController and
 writes one JSON object per line without interpreting raw torque as a calibrated
-physical quantity.
+physical quantity. R3 records remain accepted for before/after comparison.
 """
 import argparse
 import json
@@ -17,7 +17,8 @@ if str(REPO_ROOT) not in sys.path:
   sys.path.insert(0, str(REPO_ROOT))
 
 
-PREFIX = "V62_R3_ECU_FEEDBACK "
+PREFIX = "V62_R4_ECU_FEEDBACK "
+LEGACY_PREFIX = "V62_R3_ECU_FEEDBACK "
 
 
 def parse_log_record(record):
@@ -25,9 +26,10 @@ def parse_log_record(record):
   try:
     outer = json.loads(str(record))
     message = str(outer.get("msg", ""))
-    if PREFIX not in message:
-      return None
-    return json.loads(message.split(PREFIX, 1)[1])
+    for prefix in (PREFIX, LEGACY_PREFIX):
+      if prefix in message:
+        return json.loads(message.split(prefix, 1)[1])
+    return None
   except (TypeError, ValueError, json.JSONDecodeError):
     return None
 
@@ -68,7 +70,7 @@ def main():
   parser.add_argument("--out", required=True, type=Path, help="output JSONL path")
   args = parser.parse_args()
   count = export(args.logs, args.out)
-  print("exported {} V6.2-R3 observations to {}".format(count, args.out))
+  print("exported {} V6.2 observations to {}".format(count, args.out))
 
 
 if __name__ == "__main__":

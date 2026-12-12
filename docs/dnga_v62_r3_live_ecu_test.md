@@ -1,5 +1,9 @@
 # DNGA V6.2-R3 live ECU-feedback candidate
 
+Historical/superseded on the `V6.2-R4-live-ecu-test` branch. R3's planner-gap
+actuation was rejected by the expanded replay; see
+`docs/dnga_v62_r4_evidence_candidate.md` for the revised controller.
+
 Status: active source candidate for a controlled ECU-feedback test. It is not a validated road release, and it does not prove that Toyota accepts the commands or that a raw torque field represents calibrated motor/engine torque.
 
 ## Runtime integration

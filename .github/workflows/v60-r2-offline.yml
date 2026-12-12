@@ -1,12 +1,14 @@
-name: DNGA v6.0 R2 integration (offline)
+name: DNGA R2/V6.2 integration (offline)
 
 on:
   push:
     branches:
       - v6.0
+      - V6.2-R4-live-ecu-test
   pull_request:
     branches:
       - v6.0
+      - V6.2-R4-live-ecu-test
   workflow_dispatch:
 
 jobs:
@@ -31,6 +33,9 @@ jobs:
       - name: Integrated v6 R2 command tests (fake messaging/feedback, no ECU)
         run: |
           python selfdrive/car/dnga/tests/test_v60_integrated_r2.py -v
+      - name: V6.2 ECU-feedback exporter tests
+        run: |
+          python selfdrive/car/dnga/tests/test_v62_ecu_feedback_export.py -v
       - name: Read-only marked lead/turn advisory regression (no CAN output)
         run: |
           python selfdrive/car/dnga/tests/test_v60_offline_turn_lead_review.py -v

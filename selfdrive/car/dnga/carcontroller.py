@@ -13,7 +13,7 @@ from selfdrive.car.dnga.dnga_hybrid_feedback import hybrid_brake_feedback_state,
 from selfdrive.car.dnga.longitudinal import (
   LongitudinalController,
   R2_MOVING_MIN_SPEED,
-  V62_R3_TARGET_HORIZON_S,
+  V62_TARGET_HORIZON_S,
 )
 from selfdrive.car.dnga.values import BrakeState, DBC, CarControllerParams
 from selfdrive.car.dnga.stock_release_observer import compare as compare_stock_release
@@ -224,22 +224,33 @@ class CarController:
             getattr(CS, 'v61_camera_acc', None), command,
             feedback_state, float(CS.out.vEgo), rpm)
           comparison.update({
-            'diagnostic_schema': 3,
-            'candidate': 'V6.2-R3-live-ecu-test',
+            'diagnostic_schema': 4,
+            'candidate': 'V6.2-R4-live-ecu-test',
             'before_interlock': before_interlock,
             'actuator_accel_request_mps2': float(actuators.accel),
             'a_ego_mps2': float(CS.out.aEgo),
             'r2_phase': getattr(self.longitudinal, 'r2_authority', None),
             'v62_phase': getattr(self.longitudinal, 'v62_phase', None),
             'v62_reference_reason': getattr(self.longitudinal, 'v62_reference_reason', None),
-            'v62_target_horizon_s': V62_R3_TARGET_HORIZON_S,
+            'v62_target_horizon_s': V62_TARGET_HORIZON_S,
             'v62_plan_reference_mps': getattr(self.longitudinal, 'v62_plan_reference_mps', None),
             'v62_command_reference_mps': getattr(self.longitudinal, 'v62_command_reference_mps', None),
             'v62_release_reference_mps': getattr(self.longitudinal, 'v62_release_reference_mps', None),
             'v62_planner_gap_kph': getattr(self.longitudinal, 'v62_planner_gap_kph', None),
             'v62_legacy_gap_kph': getattr(self.longitudinal, 'v62_legacy_gap_kph', None),
+            'v62_stock_gap_kph': getattr(self.longitudinal, 'v62_stock_gap_kph', None),
             'v62_applied_gap_kph': getattr(self.longitudinal, 'v62_applied_gap_kph', None),
             'v62_active_cycle': bool(getattr(self.longitudinal, 'v62_active_cycle', False)),
+            'v62_ready_prepare_active': bool(getattr(
+              self.longitudinal, 'v62_ready_prepare_active', False)),
+            'v62_ready_prepare_fraction': getattr(
+              self.longitudinal, 'v62_ready_prepare_fraction', None),
+            'v62_reference_strength': getattr(
+              self.longitudinal, 'v62_reference_strength', None),
+            'v62_cycle_reference_mps': getattr(
+              self.longitudinal, 'v62_cycle_reference_mps', None),
+            'v62_reference_clamped': bool(getattr(
+              self.longitudinal, 'v62_reference_clamped', False)),
             'plan_source': getattr(self.longitudinal, 'plan_source', None),
             'plan_age_frames': getattr(self.longitudinal, 'v62_plan_age_frames', None),
             'plan_speed_count': len(getattr(self.longitudinal, 'plan_speeds', ())),
@@ -258,14 +269,14 @@ class CarController:
             'sent_0x271_hex': bytes(brake_can[2]).hex(),
           })
           cloudlog.info(
-            'V62_R3_ECU_FEEDBACK %s',
+            'V62_R4_ECU_FEEDBACK %s',
             json.dumps(comparison, sort_keys=True, separators=(',', ':')),
           )
         except Exception as exc:
           if not self.v62_log_error_reported:
             self.v62_log_error_reported = True
             try:
-              cloudlog.warning('V62_R3_ECU_FEEDBACK_ERROR %r', exc)
+              cloudlog.warning('V62_R4_ECU_FEEDBACK_ERROR %r', exc)
             except Exception:
               pass
     self.last_steer = apply_steer

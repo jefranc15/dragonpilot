@@ -1,4 +1,4 @@
-# DNGA Toyota Yaris Cross HEV — v6.0 (R2 on V5.0 scaling)
+# DNGA Toyota Yaris Cross HEV — V6.2-R4 evidence candidate
 
 **Experimental integration, not road-ready:** one DNGA longitudinal controller
 is selected unconditionally in `carcontroller.py`. The moving-brake behavior
@@ -59,18 +59,21 @@ Their history is available from V5.2 branches.
    V5.0 urgent (+0.015), emergency (+0.030), and physical
    deceleration-governor paths remain unattenuated. Release continues
    with V5.0's -0.015 step; the first magnitude is not fixed.
-6. During R2 moving BRAKING, the lower 0x273 `ACC_CMD` is based on
-   the newly fitted stock gap (-0.3159 + 7.0102 * strength +
-   0.03394 * speed_kph), reduced to **85%** for normal comfort
-   braking, not for urgency. Target slewing remains +0.18/-0.35
-   km/h per 20 Hz update. No direct motor torque/regenerative
-   current control is asserted or proved. See
-   `docs/dnga_v60_stock_acc_comfort_fit.md` for data and limitations.
-7. Normal moving release ramps brake strength down with the V5.0
-   release rate/confirmation, then proposes a 16-update (80 frames,
-   0.8-second) READY/1224/-0.4 phase. This shortened release hypothesis
-   remains UNVALIDATED against actual hybrid ECU behavior and previous
-   engine-rev events. Historical SNG release remains unchanged.
+6. During normal R2 moving BRAKING, R4 uses the fitted stock 0x273 gap
+   (-0.3159 + 7.0102 * requested_strength + 0.03394 * speed_kph),
+   clamped to the observed domain and the existing 10.7 km/h maximum.
+   The gentler V6.0 magnitude-derived target is retained as a floor. The
+   recorded 0.45-second planner point is diagnostic-only because replay
+   showed it would neutralize most V6.0 BRAKING samples. No direct motor
+   torque/regenerative current control is asserted or proved.
+7. An already-authorized mild demand may pre-shape the 0x273 target in
+   READY without creating or delaying 0x271. On normal BRAKING entry the
+   stock-fit target is loaded immediately, then its absolute value cannot
+   recover upward while 0x271 remains active. It is held through the existing
+   16-update (80-frame, 0.8-second) READY/1224/-0.4 release phase. These phase
+   coordination hypotheses remain physically unvalidated. Historical SNG and
+   urgent-started release behavior remain unchanged. See
+   `docs/dnga_v62_r4_evidence_candidate.md`.
 8. After normal moving braking clears, a 0.20-second minimum cooldown,
    plus two confirmed 20 Hz samples, and a minimum 0.08 planned/requested
    brake demand prevent tiny oscillations from interrupting the READY/pump

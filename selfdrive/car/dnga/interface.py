@@ -106,8 +106,8 @@ class CarInterface(CarInterfaceBase):
 
     ret.enableGasInterceptor = False  # no physical gas interceptor
 
-    # V6.2-R3 live ECU-feedback candidate uses the inherited V6.0 OP
-    # longitudinal controller with a bounded normal-braking 0x273 reference.
+    # V6.2-R4 evidence candidate uses the inherited V6.0 OP longitudinal
+    # controller with coordinated READY/BRAKING/RELEASE 0x273 references.
     ret.openpilotLongitudinalControl = True
 
     # CarState owns the software ACC MAIN/SET/RES latch and publishes the exact

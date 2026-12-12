@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from export_v62_ecu_feedback import PREFIX, parse_log_record
+from export_v62_ecu_feedback import LEGACY_PREFIX, PREFIX, parse_log_record
 
 
 class V62FeedbackExportTests(unittest.TestCase):
@@ -14,6 +14,11 @@ class V62FeedbackExportTests(unittest.TestCase):
     self.assertIsNone(parse_log_record(json.dumps({"msg": "other"})))
     self.assertIsNone(parse_log_record("not-json"))
     self.assertIsNone(parse_log_record(json.dumps({"msg": PREFIX + "{"})))
+
+  def test_accepts_r3_records_for_before_after_export(self):
+    payload = {"candidate": "V6.2-R3-live-ecu-test", "frame": 20}
+    record = json.dumps({"msg": LEGACY_PREFIX + json.dumps(payload)})
+    self.assertEqual(parse_log_record(record), payload)
 
 
 if __name__ == "__main__":

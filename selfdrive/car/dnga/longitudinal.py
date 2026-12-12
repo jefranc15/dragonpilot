@@ -1,9 +1,11 @@
-"""DNGA V6.2-R3 ECU-feedback candidate on the V6.0 R2 brake policy.
+"""DNGA V6.2-R4 evidence candidate on the V6.0 R2 brake policy.
 
 This is a single stateful controller. It inherits the existing DNGA
-longitudinal session/lead/stop-and-go/handoff handling; only the moving
-hydraulic decision and normal moving 0x273 reference change. The V5.0
-coast-first arbitration is NOT invoked while R2 owns moving braking.
+longitudinal session/lead/stop-and-go/handoff handling. R4 leaves the V6.0
+0x271 hydraulic decision, magnitude, ramp and release timing unchanged. It
+coordinates the normal moving 0x273 reference across READY, BRAKING and
+RELEASE. The V5.0 coast-first arbitration is NOT invoked while R2 owns moving
+braking.
 
 This source is for a controlled ECU-feedback test. It is not proof of physical
 braking, regenerative allocation, ECU acceptance, or road safety.
@@ -52,26 +54,29 @@ R2_COMFORT_GAP_FACTOR = 0.85
 R2_STOCK_NORMAL_STEP = 0.020
 R2_COMFORT_NORMAL_STEP = 0.75 * R2_STOCK_NORMAL_STEP
 
-# V6.2-R3 live ECU-feedback candidate.  The 0.45 s reference sits inside the
-# configured 0.40-0.50 s HEV actuator-delay window.  DP 0.8.13 publishes 17
-# speed points over the first 2.5 s at these model time indices.  Requiring the
-# exact validated shape makes an unknown planner schema fall back to V6.0.
-V62_R3_TARGET_HORIZON_S = 0.45
-V62_R3_PLAN_TIMES = tuple(10.0 * ((index / 32.0) ** 2) for index in range(17))
-V62_R3_PLAN_MAX_AGE_FRAMES = 10  # Match the 100 ms backward alignment used by the supplied replay.
+# V6.2-R4 keeps the recorded 0.45 s planner reference for diagnostics only.
+# The supplied replay showed that using it as a one-sided minimum gap would
+# neutralize 84.1% of recorded V6.0 BRAKING samples. DP 0.8.13 publishes 17
+# speed points over the first 2.5 s at these model time indices. Requiring the
+# exact shape keeps READY preparation and diagnostics scoped to the schema
+# evaluated in the supplied replay; the value itself has no actuator authority.
+V62_TARGET_HORIZON_S = 0.45
+V62_PLAN_TIMES = tuple(10.0 * ((index / 32.0) ** 2) for index in range(17))
+V62_PLAN_MAX_AGE_FRAMES = 10  # Match the 100 ms backward alignment used by the supplied replay.
+V62_READY_PREPARE_MIN_DEMAND = 0.01  # Half the inherited hydraulic deadband; reject smaller noise.
 
 
-def v62_r3_plan_reference_mps(speeds):
-  """Return a validated 0.45 s planner speed, or None for safe V6.0 fallback."""
+def v62_plan_reference_mps(speeds):
+  """Return the diagnostic 0.45 s planner speed, or None when invalid."""
   try:
     values = tuple(float(value) for value in speeds)
   except Exception:
     return None
-  if len(values) != len(V62_R3_PLAN_TIMES):
+  if len(values) != len(V62_PLAN_TIMES):
     return None
   if any(not isfinite(value) or value < 0.0 for value in values):
     return None
-  return float(interp(V62_R3_TARGET_HORIZON_S, V62_R3_PLAN_TIMES, values))
+  return float(interp(V62_TARGET_HORIZON_S, V62_PLAN_TIMES, values))
 
 
 def r2_brake_cap(v_ego, *, curve, urgent, guard_active, lead_cap):
@@ -143,8 +148,39 @@ class LongitudinalController(BaseLongitudinalController):
     self.v62_plan_age_frames = 1000000
     self.v62_planner_gap_kph = 0.0
     self.v62_legacy_gap_kph = 0.0
+    self.v62_stock_gap_kph = 0.0
     self.v62_applied_gap_kph = 0.0
     self.v62_active_cycle = False
+    self.v62_ready_prepare_active = False
+    self.v62_ready_prepare_fraction = 0.0
+    self.v62_reference_strength = 0.0
+    self.v62_cycle_reference_mps = None
+    self.v62_prepare_reference_mps = None
+    self.v62_reference_clamped = False
+
+  def _v62_observe_plan(self, frame, plan):
+    """Validate and retain the replayed planner point without using it as a target."""
+    self.v62_plan_age_frames = frame - int(getattr(self, "plan_frame", -1000000))
+    fresh = bool(
+      plan.fresh
+      and 0 <= self.v62_plan_age_frames <= V62_PLAN_MAX_AGE_FRAMES
+    )
+    reference = (
+      v62_plan_reference_mps(getattr(self, "plan_speeds", ()))
+      if fresh else None
+    )
+    self.v62_plan_reference_mps = reference
+    return reference
+
+  @staticmethod
+  def _v62_bound_reference(v_ego, candidate, previous=None):
+    """Keep a moving-cycle target non-increasing inside the V6.0 gap bound."""
+    v_ego = max(0.0, float(v_ego))
+    candidate = max(0.0, min(v_ego, float(candidate)))
+    if previous is not None:
+      candidate = min(candidate, float(previous))
+    minimum = max(0.0, v_ego - R2_TARGET_GAP_MAX_KPH / 3.6)
+    return max(minimum, candidate)
 
   def _update_stop_hold(self, CS, frame, session, apply_accel, plan, lead_state):
     """Retain the inherited HOLD state machine, gating *automatic* standstill
@@ -201,6 +237,9 @@ class LongitudinalController(BaseLongitudinalController):
 
   def _update_hydraulic(self, CS, frame, session, apply_accel, plan, lead_state):
     v = max(0.0, float(CS.out.vEgo))
+    planner_reference = self._v62_observe_plan(frame, plan)
+    self.v62_ready_prepare_active = False
+    self.v62_ready_prepare_fraction = 0.0
     # All V5.0 SNG, CREEPING, HOLD, and low-speed actuator transitions use
     # the SAME inherited controller instance and its continuously maintained
     # lead, brake and hold state. No secondary low-speed controller.
@@ -215,6 +254,8 @@ class LongitudinalController(BaseLongitudinalController):
       self.r2_curve_entry_counter = 0
       self.r2_normal_reentry_counter = 0
       self.r2_normal_reentry_until_frame = frame
+      self.v62_reference_strength = 0.0
+      self.v62_prepare_reference_mps = None
       return super()._update_hydraulic(CS, frame, session, apply_accel, plan, lead_state)
 
     # R2 no longer consults V5.0's moving lead->coast->hydraulic gate, coast
@@ -334,8 +375,66 @@ class LongitudinalController(BaseLongitudinalController):
     distance_val = int(clip(getattr(CS, "op_distance_val", 1), 0, 2))
     lead_cap = distance_profile(distance_val)[1]
 
+    # R4 target coordination observes the same bounded demand/cap used by the
+    # V6.0 hydraulic policy, but does not change that policy. The normal 0x273
+    # reference may therefore represent the requested trajectory while 0x271
+    # retains its gentler filtered magnitude.
+    reference_demand = demand
+    curve_prepare_context = bool(
+      curve_candidate
+      and self.r2_curve_entry_counter >= max(1, P.CURVE_ENTRY_COUNT - 1)
+    )
+    ready_context = bool(lead_allowed or curve_prepare_context or set_speed_allowed)
+    if curve_prepare_context and not authorized:
+      reference_demand = raw_demand
+    reference_curve = bool((curve_allowed or curve_candidate) and not lead_allowed)
+    reference_cap = r2_brake_cap(
+      v, curve=reference_curve, urgent=urgent or emergency,
+      guard_active=guard.active, lead_cap=lead_cap,
+    )
+    reference_scale = interp(v, [0.0, 140.0 * CV.KPH_TO_MS], [1.0, 1.0 / 1.5])
+    if reference_demand > 0.0 or self.brake_active:
+      reference_request = max(
+        reference_demand,
+        guard.request if guard.active else 0.0,
+        self.apply_brake if self.brake_active else 0.0,
+      )
+      self.v62_reference_strength = float(clip(
+        reference_request * reference_scale,
+        R2_FIRST_BRAKE,
+        max(R2_FIRST_BRAKE, reference_cap),
+      ))
+    else:
+      self.v62_reference_strength = 0.0
+
+    # Stock traces developed a below-vEgo target while still in READY. Scope a
+    # bounded preparation to already-authorized mild demand (or the existing
+    # curve confirmation window), and only when the exact replayed plan schema
+    # is present. It does not delay or create a V6.0 0x271 request.
+    self.v62_ready_prepare_active = bool(
+      planner_reference is not None
+      and session.allowed
+      and not self.brake_active
+      and not need_brake
+      and frame >= self.r2_release_until_frame
+      and ready_context
+      and reference_demand >= V62_READY_PREPARE_MIN_DEMAND
+    )
+    if self.v62_ready_prepare_active:
+      self.v62_ready_prepare_fraction = float(clip(
+        reference_demand / max(P.DECEL_DEADBAND, 1e-6), 0.0, 1.0,
+      ))
+
     if need_brake:
       if not self.brake_active:
+        # A demand arriving after the prior release window is a new cycle. Do
+        # not let a previous absolute hold constrain its independently bounded
+        # target. A re-entry inside the release window remains one continuous
+        # coordinated cycle.
+        if not self.r2_moving and frame >= self.r2_release_until_frame:
+          self.v62_active_cycle = False
+          self.v62_cycle_reference_mps = None
+          self.v62_release_reference_mps = None
         # Ordinary moving entry stays gentle. A *trusted, planner-authorized*
         # urgent lead may start above 0.08 to avoid an under-request on the
         # first 50 ms CAN frame. Use historical DNGA entry ceilings rather
@@ -419,28 +518,29 @@ class LongitudinalController(BaseLongitudinalController):
 
   def _build_command(self, CS, frame, session, plan, lead_state, brake, propulsion):
     # The base computes ALL existing V5.0 SNG, emergency/session and
-    # positive-accel gating. V6.2-R3 changes only the normal R2-owned 0x273
-    # reference. Hydraulic authority, magnitude, urgent/emergency behavior,
-    # SNG/HOLD, overrides and the final HEV interlock remain inherited.
+    # positive-accel gating. R4 changes only the coordinated normal R2-owned
+    # 0x273 reference. Hydraulic authority, magnitude, urgent/emergency
+    # behavior, SNG/HOLD, overrides and the final HEV interlock remain
+    # inherited.
     command = super()._build_command(CS, frame, session, plan, lead_state, brake, propulsion)
-    self.v62_plan_age_frames = frame - int(getattr(self, "plan_frame", -1000000))
+    planner_reference = self._v62_observe_plan(frame, plan)
     v62_plan_fresh = bool(
       plan.fresh
-      and 0 <= self.v62_plan_age_frames <= V62_R3_PLAN_MAX_AGE_FRAMES
-    )
-    planner_reference = (
-      v62_r3_plan_reference_mps(getattr(self, "plan_speeds", ()))
-      if v62_plan_fresh else None
+      and 0 <= self.v62_plan_age_frames <= V62_PLAN_MAX_AGE_FRAMES
     )
     planner_fallback_reason = (
-      "stale_plan_v60_fallback"
+      "stale_plan_diagnostic_only"
       if not v62_plan_fresh
-      else "invalid_plan_v60_fallback"
+      else "invalid_plan_diagnostic_only"
     )
-    self.v62_plan_reference_mps = planner_reference
-    self.v62_planner_gap_kph = 0.0
+    self.v62_planner_gap_kph = (
+      max(0.0, (float(CS.out.vEgo) - planner_reference) * 3.6)
+      if planner_reference is not None else 0.0
+    )
     self.v62_legacy_gap_kph = 0.0
+    self.v62_stock_gap_kph = 0.0
     self.v62_applied_gap_kph = 0.0
+    self.v62_reference_clamped = False
 
     if not session.enabled:
       self.v62_phase = "DISABLED"
@@ -455,13 +555,14 @@ class LongitudinalController(BaseLongitudinalController):
     else:
       self.v62_phase = "READY"
       self.v62_reference_reason = (
-        "planner_ready_reference" if planner_reference is not None
+        "planner_observation_only" if planner_reference is not None
         else planner_fallback_reason
       )
 
     moving_r2 = bool(session.allowed and not CS.out.standstill and
                      CS.out.vEgo >= R2_MOVING_MIN_SPEED and
-                     (self.r2_moving or (brake.release_pump and frame < self.r2_release_until_frame)))
+                     (self.r2_moving or self.v62_ready_prepare_active or
+                      (brake.release_pump and frame < self.r2_release_until_frame)))
     if moving_r2:
       v_kph = max(0.0, float(CS.out.vEgo) * 3.6)
       urgent_reference = bool(self.urgent_brake or lead_state.urgent)
@@ -469,55 +570,98 @@ class LongitudinalController(BaseLongitudinalController):
                     if brake.hydraulic else 0.0)
       self.v62_legacy_gap_kph = float(legacy_gap)
 
-      if brake.hydraulic:
-        self.v62_phase = "BRAKING"
-        if planner_reference is not None and not urgent_reference:
-          # Planner speed owns normal trajectory tracking, while the deployed
-          # V6.0 gap remains a one-sided maximum-deceleration envelope.  The
-          # reference is capped at vEgo, so a BRAKING frame can never request
-          # positive propulsion.  This can soften 0x273 but cannot strengthen
-          # it beyond the previous controller.
-          planner_gap = max(0.0, (float(CS.out.vEgo) - planner_reference) * 3.6)
-          target_gap = min(float(legacy_gap), planner_gap)
-          self.v62_planner_gap_kph = planner_gap
-          self.v62_active_cycle = True
-          self.v62_reference_reason = "planner_normal_bounded_by_v60"
-        else:
-          target_gap = float(legacy_gap)
-          self.v62_active_cycle = False
-          self.v62_reference_reason = (
-            "urgent_v60_reference" if urgent_reference
-            else planner_fallback_reason
-          )
-
+      if self.v62_ready_prepare_active and not brake.hydraulic and not brake.release_pump:
+        self.v62_phase = "READY"
+        stock_gap = r2_stock_acc_gap_kph(v_kph, self.v62_reference_strength)
+        target_gap = stock_gap * self.v62_ready_prepare_fraction
+        self.v62_stock_gap_kph = float(stock_gap)
         change = clip(target_gap - self.r2_gap_kph,
                       -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
         self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
-        command.speed = max(0.0, float(CS.out.vEgo) - self.r2_gap_kph / 3.6)
+        candidate = max(0.0, float(CS.out.vEgo) - self.r2_gap_kph / 3.6)
+        bounded = self._v62_bound_reference(
+          CS.out.vEgo, candidate, self.v62_prepare_reference_mps,
+        )
+        self.v62_reference_clamped = abs(bounded - candidate) > 1e-6
+        command.speed = bounded
+        # Factory entry traces used READY with ACCEL framing while their target
+        # was already below ego. This preparation never creates 0x271 braking.
+        command.is_accel = True
+        command.is_decel = False
+        self.v62_prepare_reference_mps = float(command.speed)
+        self.v62_reference_reason = "stock_ready_prepare"
+
+      elif brake.hydraulic:
+        self.v62_phase = "BRAKING"
+        if urgent_reference and not self.v62_active_cycle:
+          target_gap = float(legacy_gap)
+          change = clip(target_gap - self.r2_gap_kph,
+                        -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
+          self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
+          self.v62_reference_reason = "urgent_v60_reference"
+          previous_reference = None
+        else:
+          # The recorded stock gap/0x271 relationship is used with the bounded
+          # requested strength, not the gentler filtered 0x271 magnitude. The
+          # prior V6.0 target remains a hard floor; the diagnostic planner point
+          # can no longer soften or neutralize a BRAKING target.
+          reference_strength = max(self.apply_brake, self.v62_reference_strength)
+          stock_gap = r2_stock_acc_gap_kph(v_kph, reference_strength)
+          self.v62_stock_gap_kph = float(stock_gap)
+          target_gap = max(float(legacy_gap), float(stock_gap))
+          first_normal_frame = not self.v62_active_cycle
+          if first_normal_frame:
+            # Stock samples had the below-vEgo gap established at 0x271 entry;
+            # do not spend ~1 s slewing up from a neutral V6.0 target.
+            self.r2_gap_kph = clip(target_gap, 0.0, v_kph)
+            self.v62_active_cycle = True
+          else:
+            change = clip(target_gap - self.r2_gap_kph,
+                          -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
+            self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
+          self.v62_reference_reason = "stock_demand_gap_v60_floor"
+          previous_reference = (
+            self.v62_cycle_reference_mps
+            if self.v62_cycle_reference_mps is not None
+            else self.v62_prepare_reference_mps
+          )
+
+        candidate = max(0.0, float(CS.out.vEgo) - self.r2_gap_kph / 3.6)
+        if self.v62_active_cycle:
+          bounded = self._v62_bound_reference(
+            CS.out.vEgo, candidate, previous_reference,
+          )
+          self.v62_reference_clamped = abs(bounded - candidate) > 1e-6
+          command.speed = bounded
+          self.v62_cycle_reference_mps = float(command.speed)
+        else:
+          command.speed = candidate
         command.is_accel = False
         command.is_decel = True
         self.v62_release_reference_mps = float(command.speed)
+        self.v62_prepare_reference_mps = None
 
       elif brake.release_pump:
         self.v62_phase = "RELEASE"
-        if self.v62_active_cycle and self.v62_release_reference_mps is not None:
-          # Hold the last absolute transmitted target.  If the vehicle surges,
-          # the target cannot rise with it; if ego falls below the held target,
-          # cap at ego to avoid a positive request during release.  Also keep
-          # an unexpected speed jump inside the deployed V6.0 maximum gap;
-          # absolute hold must not create an unbounded deceleration request.
-          minimum_reference = max(
-            0.0,
-            float(CS.out.vEgo) - R2_TARGET_GAP_MAX_KPH / 3.6,
+        if self.v62_active_cycle and self.v62_cycle_reference_mps is not None:
+          # Keep the coordinated absolute target through the existing 0.8 s
+          # pump release. It cannot chase a speed surge upward; falling ego and
+          # the V6.0 10.7 km/h gap bound remain one-sided safety limits.
+          candidate = min(
+            float(CS.out.vEgo), float(self.v62_cycle_reference_mps),
           )
-          command.speed = max(
-            minimum_reference,
-            min(float(CS.out.vEgo), float(self.v62_release_reference_mps)),
+          bounded = self._v62_bound_reference(
+            CS.out.vEgo, candidate, self.v62_cycle_reference_mps,
           )
+          self.v62_reference_clamped = abs(bounded - candidate) > 1e-6
+          command.speed = bounded
+          self.v62_cycle_reference_mps = float(command.speed)
+          self.v62_release_reference_mps = float(command.speed)
           self.r2_gap_kph = max(0.0, (float(CS.out.vEgo) - command.speed) * 3.6)
-          self.v62_reference_reason = "hold_last_normal_reference"
+          self.v62_reference_reason = "hold_coordinated_absolute_reference"
         else:
-          # Preserve the exact V6.0 urgent/missing-plan release behavior.
+          # Preserve the exact V6.0 release reference for an urgent-started
+          # cycle, which was deliberately excluded from the normal retune.
           change = clip(-self.r2_gap_kph,
                         -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
           self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
@@ -529,8 +673,10 @@ class LongitudinalController(BaseLongitudinalController):
       self.v62_applied_gap_kph = max(0.0, (float(CS.out.vEgo) - float(command.speed)) * 3.6)
     else:
       self.r2_gap_kph = 0.0
+      self.v62_prepare_reference_mps = None
       if frame >= self.r2_release_until_frame:
         self.v62_active_cycle = False
         self.v62_release_reference_mps = None
+        self.v62_cycle_reference_mps = None
     self.v62_command_reference_mps = float(command.speed)
     return command
