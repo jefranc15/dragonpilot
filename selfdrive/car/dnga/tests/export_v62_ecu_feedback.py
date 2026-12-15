@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export V6.2-R4 joined controller/ECU observations from one or more rlogs.
+"""Export V6.3 and earlier joined controller/ECU observations from rlogs.
 
 The full-rate sent/received CAN remains in each rlog.  This exporter extracts
 the compact V62_R4_ECU_FEEDBACK JSON summaries emitted by CarController and
@@ -17,7 +17,8 @@ if str(REPO_ROOT) not in sys.path:
   sys.path.insert(0, str(REPO_ROOT))
 
 
-PREFIX = "V62_R4_ECU_FEEDBACK "
+PREFIX = "V63_ECU_FEEDBACK "
+V62_PREFIX = "V62_R4_ECU_FEEDBACK "
 LEGACY_PREFIX = "V62_R3_ECU_FEEDBACK "
 
 
@@ -26,7 +27,7 @@ def parse_log_record(record):
   try:
     outer = json.loads(str(record))
     message = str(outer.get("msg", ""))
-    for prefix in (PREFIX, LEGACY_PREFIX):
+    for prefix in (PREFIX, V62_PREFIX, LEGACY_PREFIX):
       if prefix in message:
         return json.loads(message.split(prefix, 1)[1])
     return None
@@ -70,8 +71,9 @@ def main():
   parser.add_argument("--out", required=True, type=Path, help="output JSONL path")
   args = parser.parse_args()
   count = export(args.logs, args.out)
-  print("exported {} V6.2 observations to {}".format(count, args.out))
+  print("exported {} V6.3-compatible observations to {}".format(count, args.out))
 
 
 if __name__ == "__main__":
   main()
+

@@ -1,4 +1,4 @@
-# DNGA Toyota Yaris Cross HEV — V6.2-R4 evidence candidate
+# DNGA Toyota Yaris Cross HEV — V6.3 feedback-gated release candidate
 
 **Experimental integration, not road-ready:** one DNGA longitudinal controller
 is selected unconditionally in `carcontroller.py`. The moving-brake behavior
@@ -59,7 +59,7 @@ Their history is available from V5.2 branches.
    V5.0 urgent (+0.015), emergency (+0.030), and physical
    deceleration-governor paths remain unattenuated. Release continues
    with V5.0's -0.015 step; the first magnitude is not fixed.
-6. During normal R2 moving BRAKING, R4 uses the fitted stock 0x273 gap
+6. During normal R2 moving BRAKING, V6.3 retains R4's fitted stock 0x273 gap
    (-0.3159 + 7.0102 * requested_strength + 0.03394 * speed_kph),
    clamped to the observed domain and the existing 10.7 km/h maximum.
    The gentler V6.0 magnitude-derived target is retained as a floor. The
@@ -69,18 +69,20 @@ Their history is available from V5.2 branches.
 7. An already-authorized mild demand may pre-shape the 0x273 target in
    READY without creating or delaying 0x271. On normal BRAKING entry the
    stock-fit target is loaded immediately, then its absolute value cannot
-   recover upward while 0x271 remains active. It is held through the existing
-   16-update (80-frame, 0.8-second) READY/1224/-0.4 release phase. These phase
-   coordination hypotheses remain physically unvalidated. Historical SNG and
-   urgent-started release behavior remain unchanged. See
-   `docs/dnga_v62_r4_evidence_candidate.md`.
+   recover upward while 0x271 remains active. V6.3 changes the moving
+   16-update (80-frame, 0.8-second) READY/1224/-0.4 release phase to neutral
+   0x273 mode bits and raises the absolute target by at most 0.35 km/h per
+   20 Hz update. The same bounded recovery continues after the pump tail until
+   the target reaches current speed. Historical low-speed/SNG release behavior
+   remains unchanged. See `docs/dnga_v63_feedback_gated_release.md`.
 8. After normal moving braking clears, a 0.20-second minimum cooldown,
    plus two confirmed 20 Hz samples, and a minimum 0.08 planned/requested
    brake demand prevent tiny oscillations from interrupting the READY/pump
    phase. Already-authorized urgent/emergency leads bypass normal reentry
-   inhibition. V5.0's emergency lead supervision, normal accelerator
-   gating and HEV feedback rules remain inherited; physical response
-   is still unvalidated.
+   inhibition. After any real brake event, positive propulsion is also vetoed
+   until 0x275, 0x2C9, 0x12A and 0x125 are all fresh and nonpositive for the
+   inherited three-update confirmation while measured acceleration is settled.
+   These unvalidated raw fields have veto-only authority and never size braking.
 
 ## Safety status
 
@@ -94,8 +96,9 @@ from `longitudinal.py`, without a V5/R2 selector.
 - During **low-speed/SNG, HOLD and CREEPING**, it uses historical inherited
   methods and the old neutral 0x273 hydraulic target. This preserves SNG
   CAN behavior instead of applying a moving-only interlock to every speed.
-- During **post-release handoff**, it neutralizes both 0x273 mode bits while
-  physical brake feedback or the inherited handoff state blocks acceleration.
+- During **moving release and post-release handoff**, it neutralizes both
+  0x273 mode bits, preserves the bounded recovery target through the final
+  interlock, and blocks acceleration while delayed feedback remains positive.
 
 **Do not treat this integration as road-ready.** It has not been verified
 against actual ECU response, safe stopping distance, or the earlier RPM-surge
@@ -130,3 +133,4 @@ git fetch origin refs/heads/v6.0:refs/remotes/origin/v6.0
 git diff --stat origin/v6.0-pre-v50-scaling..origin/v6.0
 git show origin/v6.0:selfdrive/car/dnga/longitudinal.py
 ```
+

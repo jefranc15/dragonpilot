@@ -15,6 +15,13 @@ HYBRID_TORQUE_RELEASE_MAX_RAW = 1000
 HYBRID_TORQUE_RELEASE_MAX_11BIT = 82
 HYBRID_BRAKE_REQUEST_CLEAR_MIN = -100  # 0x275 word 0; active is ~-500..
 HYBRID_FRICTION_CLEAR_MAX = 0  # 0x08C byte 2 stock handoff value
+# V6.3 uses the four unvalidated torque-related fields only as a conservative
+# post-brake propulsion veto.  C7 observed 0x275/0x125 clear first after Cancel,
+# followed by 0x12A/0x2C9 about 0.3 s later.  Zero is therefore the only
+# evidence-backed neutral boundary shared by all four fields.  These limits do
+# not size braking, request torque, or claim that any field is wheel torque.
+HYBRID_PROPULSION_CLEAR_MAX_RAW = 0
+HYBRID_PROPULSION_CLEAR_MAX_11BIT = 0
 HYBRID_ACTUAL_12A_MAX_ERROR = 400  # telemetry plausibility only
 HYBRID_12A_125_MAX_ERROR = 100
 
@@ -123,6 +130,12 @@ def hybrid_feedback_snapshot(car_state, frame):
     and HYBRID_TORQUE_RELEASE_MIN_11BIT <= torque_12a <= HYBRID_TORQUE_RELEASE_MAX_11BIT
     and HYBRID_TORQUE_RELEASE_MIN_11BIT <= torque_125 <= HYBRID_TORQUE_RELEASE_MAX_11BIT
   )
+  propulsion_clear = (
+    torque_request <= HYBRID_PROPULSION_CLEAR_MAX_RAW
+    and torque_actual <= HYBRID_PROPULSION_CLEAR_MAX_RAW
+    and torque_12a <= HYBRID_PROPULSION_CLEAR_MAX_11BIT
+    and torque_125 <= HYBRID_PROPULSION_CLEAR_MAX_11BIT
+  )
 
   return {
     "ages": ages,
@@ -130,6 +143,7 @@ def hybrid_feedback_snapshot(car_state, frame):
     "consistent": bool(consistent),
     "brakes_clear": bool(brakes_clear),
     "torque_ramp_ready": bool(torque_ramp_ready),
+    "propulsion_clear": bool(propulsion_clear),
     "brake_request": brake_request,
     "torque_request": torque_request,
     "torque_actual": torque_actual,
@@ -162,3 +176,27 @@ def hybrid_brake_feedback_state(snapshot):
     )
   )
   return bool(fresh), active
+
+
+def hybrid_propulsion_feedback_state(snapshot):
+  """Return (fresh, clear, positive) for the four veto-only observations.
+
+  The raw fields are not engineering-unit torque measurements.  This helper is
+  intentionally one-sided: it can delay a brake-to-propulsion handoff, but it
+  cannot create braking or propulsion authority.
+  """
+  ages = snapshot.get("ages", {})
+  fresh = all(
+    0 <= int(ages.get(suffix, 1000000)) <= HYBRID_FEEDBACK_MAX_AGE_FRAMES
+    for suffix in ("275", "2c9", "12a", "125")
+  )
+  values = (
+    int(snapshot.get("torque_request", 0)),
+    int(snapshot.get("torque_actual", 0)),
+    int(snapshot.get("torque_12a", 0)),
+    int(snapshot.get("torque_125", 0)),
+  )
+  clear = bool(fresh and snapshot.get("propulsion_clear", False))
+  positive = bool(fresh and any(value > 0 for value in values))
+  return bool(fresh), clear, positive
+

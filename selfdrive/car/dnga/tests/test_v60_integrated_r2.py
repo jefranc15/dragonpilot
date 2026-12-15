@@ -564,7 +564,7 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertGreater(cmd.speed, 15.0)
     self.assertTrue(self.ctrl.v62_active_cycle)
 
-  def test_v62_release_holds_last_absolute_normal_target_during_surge(self):
+  def test_v63_release_recovers_absolute_target_at_bounded_rate(self):
     self.ctrl.plan_speeds = (19.0,) * 17
     self.ctrl.plan_frame = 5
     self.tick(5)
@@ -578,14 +578,15 @@ class V60V50ScalingTests(unittest.TestCase):
     release = self.ctrl._build_command(
       self.cs, 10, self.session, self.plan, self.lead,
       BrakeRequest(False, True, False, state=0x01), None)
-    self.assertAlmostEqual(release.speed, held_target)
+    self.assertAlmostEqual(release.speed, held_target + self.module.V63_RECOVERY_STEP_KPH / 3.6)
     self.assertEqual(self.ctrl.v62_phase, "RELEASE")
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "hold_coordinated_absolute_reference")
+                     "v63_neutral_release_recovery")
     self.assertFalse(release.is_accel)
-    self.assertTrue(release.is_decel)
+    self.assertFalse(release.is_decel)
+    self.assertTrue(self.ctrl.v63_recovery_active)
 
-  def test_v62_release_absolute_hold_stays_inside_v60_max_gap(self):
+  def test_v63_release_recovery_stays_inside_v60_max_gap(self):
     self.ctrl.plan_speeds = (19.0,) * 17
     self.ctrl.plan_frame = 5
     self.tick(5)
@@ -601,7 +602,7 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertAlmostEqual((self.cs.out.vEgo - release.speed) * 3.6,
                            self.module.R2_TARGET_GAP_MAX_KPH, places=6)
     self.assertFalse(release.is_accel)
-    self.assertTrue(release.is_decel)
+    self.assertFalse(release.is_decel)
 
   def test_v62_invalid_plan_shape_is_diagnostic_only_during_braking(self):
     self.ctrl.plan_speeds = (19.0, 18.0, 17.0)
@@ -707,7 +708,7 @@ class V60V50ScalingTests(unittest.TestCase):
       BrakeRequest(False, True, False, state=0x01), None)
     self.assertLessEqual(cmd.speed, self.cs.out.vEgo)
     self.assertFalse(cmd.is_accel)
-    self.assertTrue(cmd.is_decel)
+    self.assertFalse(cmd.is_decel)
 
   def test_pid_positive_does_not_force_coast_with_negative_planner(self):
     self.tick(5)
@@ -971,12 +972,26 @@ class V60V50ScalingTests(unittest.TestCase):
     self.tick(5)
     self.ctrl.r2_moving = False
     self.ctrl.r2_release_until_frame = 150
+    self.ctrl.v63_recovery_active = True
     cmd = Command(speed=19.7, brake_state=0x01, pump=-.4,
                   is_accel=True, is_decel=False)
     result = self._real_interlock(cmd, frame=25)
     self.assertAlmostEqual(result.speed, 19.7)
     self.assertFalse(result.is_accel)
-    self.assertTrue(result.is_decel)
+    self.assertFalse(result.is_decel)
+
+  def test_integrated_interlock_preserves_postrelease_recovery_gap(self):
+    self.tick(5)
+    self.ctrl.r2_moving = False
+    self.ctrl.r2_release_until_frame = 0
+    self.ctrl.v63_recovery_active = True
+    self.ctrl.handoff_pending = True
+    cmd = Command(speed=19.7, brake_state=0x01, pump=0.,
+                  is_accel=True, is_decel=True)
+    result = self._real_interlock(cmd, frame=105)
+    self.assertAlmostEqual(result.speed, 19.7)
+    self.assertFalse(result.is_accel)
+    self.assertFalse(result.is_decel)
 
   def test_integrated_interlock_neutralizes_postrelease_handoff(self):
     self.tick(5)
@@ -1011,3 +1026,4 @@ class V60V50ScalingTests(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+

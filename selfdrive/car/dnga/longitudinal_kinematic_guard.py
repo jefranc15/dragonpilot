@@ -12,7 +12,10 @@ veto. Raw torque-related 0x275/0x2C9/0x12A/0x125 values remain logging-only.
 from dataclasses import replace
 
 from common.numpy_fast import clip, interp
-from selfdrive.car.dnga.dnga_hybrid_feedback import hybrid_brake_feedback_state
+from selfdrive.car.dnga.dnga_hybrid_feedback import (
+  hybrid_brake_feedback_state,
+  hybrid_propulsion_feedback_state,
+)
 from selfdrive.car.dnga.longitudinal_op_only import LongitudinalController as OpenpilotOnlyLongitudinalController
 from selfdrive.car.dnga.values import BrakeState, CarControllerParams, LongitudinalParams as P
 
@@ -39,6 +42,9 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
     self.kinematic_ready_counter = 0
     self.kinematic_last_a_ego = 0.0
     self.coast_release_counter = 0
+    self.v63_propulsion_feedback_fresh = False
+    self.v63_propulsion_feedback_clear = False
+    self.v63_propulsion_feedback_positive = False
 
   def _update_near_set_coast(self, CS, plan, lead_state, apply_accel):
     # Never synthesize a negative 0x273 target near the cruise setpoint.
@@ -157,6 +163,12 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
   def _update_handoff_feedback(self, session, propulsion, brake):
     """Gate propulsion after real braking until the HEV and chassis are calm."""
     brake_feedback_fresh, physical_braking = self._hybrid_brake_state(session)
+    propulsion_feedback_fresh, propulsion_feedback_clear, propulsion_feedback_positive = (
+      hybrid_propulsion_feedback_state(session.feedback)
+    )
+    self.v63_propulsion_feedback_fresh = propulsion_feedback_fresh
+    self.v63_propulsion_feedback_clear = propulsion_feedback_clear
+    self.v63_propulsion_feedback_positive = propulsion_feedback_positive
     release_active = brake.hydraulic or brake.sng_release or brake.release_pump
     unexpected_surge = (
       self.kinematic_last_a_ego >= KINEMATIC_SURGE_AEGO
@@ -166,7 +178,8 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
     # Mild negative planner demand is COAST, not a brake event. Only commanded
     # 0x271/release activity, physical brake feedback, or an unexplained surge
     # arms the brake-to-propulsion handoff.
-    if release_active or physical_braking or unexpected_surge:
+    if (release_active or physical_braking or unexpected_surge or
+        (self.handoff_pending and propulsion_feedback_positive)):
       self.handoff_pending = True
       self.handoff_ready_counter = 0
       self.kinematic_ready_counter = 0
@@ -187,6 +200,8 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
       and not release_active
       and brake_feedback_fresh
       and not physical_braking
+      and propulsion_feedback_fresh
+      and propulsion_feedback_clear
       and propulsion.positive_agreement
       and self.speed_offset >= -P.SPEED_OFFSET_EPS
       and (
@@ -309,3 +324,4 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
     brake = self._update_hydraulic(CS, frame, session, apply_accel, plan, lead_state)
     self._encode_brake(CS, session.enabled, brake)
     return self._update_propulsion(CS, frame, session, apply_accel, plan, lead_state, brake)
+

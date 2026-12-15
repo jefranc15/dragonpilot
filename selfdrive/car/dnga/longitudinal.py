@@ -1,4 +1,4 @@
-"""DNGA V6.2-R4 evidence candidate on the V6.0 R2 brake policy.
+"""DNGA V6.3 evidence-based handoff candidate on the V6.0 R2 brake policy.
 
 This is a single stateful controller. It inherits the existing DNGA
 longitudinal session/lead/stop-and-go/handoff handling. R4 leaves the V6.0
@@ -37,6 +37,10 @@ R2_RELEASE_FRAMES = 80                      # 16 x 20 Hz READY frames (0.8 s; EC
 R2_TARGET_GAP_MAX_KPH = 10.7
 R2_GAP_STEP_UP_KPH = 0.18
 R2_GAP_STEP_DOWN_KPH = 0.35
+# C2/C3 evaluated this 0.35 km/h per 50 ms recovery rate.  V6.3 applies it
+# only after a moving 0x271 brake cycle, with both 0x273 mode bits neutral.
+V63_RECOVERY_STEP_KPH = R2_GAP_STEP_DOWN_KPH
+V63_RECOVERY_EPS_KPH = 0.05
 # Fitted to checksum-valid OEM bus-2 0x271/0x273 and CarState observations.
 # 1,047 BRAKING frames (8 Nov + 4 older rlogs), 8-80 km/h, 0.08-0.87
 # encoded strength. Mean absolute OEM ACC gap fit error: ~0.221 km/h.
@@ -157,6 +161,9 @@ class LongitudinalController(BaseLongitudinalController):
     self.v62_cycle_reference_mps = None
     self.v62_prepare_reference_mps = None
     self.v62_reference_clamped = False
+    self.v63_recovery_active = False
+    self.v63_recovery_complete = False
+    self.v63_recovery_reference_mps = None
 
   def _v62_observe_plan(self, frame, plan):
     """Validate and retain the replayed planner point without using it as a target."""
@@ -181,6 +188,23 @@ class LongitudinalController(BaseLongitudinalController):
       candidate = min(candidate, float(previous))
     minimum = max(0.0, v_ego - R2_TARGET_GAP_MAX_KPH / 3.6)
     return max(minimum, candidate)
+
+  def _v63_recover_reference(self, v_ego):
+    """Raise the neutral post-brake target at a bounded absolute rate."""
+    v_ego = max(0.0, float(v_ego))
+    previous = self.v63_recovery_reference_mps
+    if previous is None:
+      previous = self.v62_release_reference_mps
+    if previous is None:
+      previous = self.v62_cycle_reference_mps
+    if previous is None:
+      previous = v_ego
+    candidate = min(v_ego, max(0.0, float(previous)) + V63_RECOVERY_STEP_KPH / 3.6)
+    minimum = max(0.0, v_ego - R2_TARGET_GAP_MAX_KPH / 3.6)
+    reference = max(minimum, candidate)
+    self.v63_recovery_reference_mps = float(reference)
+    self.v63_recovery_complete = (v_ego - reference) * 3.6 <= V63_RECOVERY_EPS_KPH
+    return float(reference)
 
   def _update_stop_hold(self, CS, frame, session, apply_accel, plan, lead_state):
     """Retain the inherited HOLD state machine, gating *automatic* standstill
@@ -488,6 +512,9 @@ class LongitudinalController(BaseLongitudinalController):
             previous_brake + R2_COMFORT_NORMAL_STEP,
           )
       self.r2_moving = True
+      self.v63_recovery_active = False
+      self.v63_recovery_complete = False
+      self.v63_recovery_reference_mps = None
       self.r2_authority = "r2_braking"
       self.handoff_pending = True
       self.handoff_ready_counter = 0
@@ -508,6 +535,9 @@ class LongitudinalController(BaseLongitudinalController):
         self.handoff_pending = True
         self.handoff_ready_counter = 0
         self.kinematic_ready_counter = 0
+        self.v63_recovery_active = True
+        self.v63_recovery_complete = False
+        self.v63_recovery_reference_mps = self.v62_release_reference_mps
       else:
         self.r2_authority = "r2_brake_ramp_down"
         return BrakeRequest(True, False, False)
@@ -545,9 +575,15 @@ class LongitudinalController(BaseLongitudinalController):
     if not session.enabled:
       self.v62_phase = "DISABLED"
       self.v62_reference_reason = "session_disabled"
+      self.v63_recovery_active = False
+      self.v63_recovery_complete = False
+      self.v63_recovery_reference_mps = None
     elif session.gas_override:
       self.v62_phase = "OVERRIDE"
       self.v62_reference_reason = "driver_gas_override"
+      self.v63_recovery_active = False
+      self.v63_recovery_complete = False
+      self.v63_recovery_reference_mps = None
     elif (CS.out.standstill or CS.out.vEgo < R2_MOVING_MIN_SPEED or
           self.sng_armed or self.stop_hold or self.sng_release_count > 0):
       self.v62_phase = "LEGACY_SNG"
@@ -561,7 +597,7 @@ class LongitudinalController(BaseLongitudinalController):
 
     moving_r2 = bool(session.allowed and not CS.out.standstill and
                      CS.out.vEgo >= R2_MOVING_MIN_SPEED and
-                     (self.r2_moving or self.v62_ready_prepare_active or
+                     (self.r2_moving or self.v62_ready_prepare_active or self.v63_recovery_active or
                       (brake.release_pump and frame < self.r2_release_until_frame)))
     if moving_r2:
       v_kph = max(0.0, float(CS.out.vEgo) * 3.6)
@@ -643,32 +679,22 @@ class LongitudinalController(BaseLongitudinalController):
 
       elif brake.release_pump:
         self.v62_phase = "RELEASE"
-        if self.v62_active_cycle and self.v62_cycle_reference_mps is not None:
-          # Keep the coordinated absolute target through the existing 0.8 s
-          # pump release. It cannot chase a speed surge upward; falling ego and
-          # the V6.0 10.7 km/h gap bound remain one-sided safety limits.
-          candidate = min(
-            float(CS.out.vEgo), float(self.v62_cycle_reference_mps),
-          )
-          bounded = self._v62_bound_reference(
-            CS.out.vEgo, candidate, self.v62_cycle_reference_mps,
-          )
-          self.v62_reference_clamped = abs(bounded - candidate) > 1e-6
-          command.speed = bounded
-          self.v62_cycle_reference_mps = float(command.speed)
-          self.v62_release_reference_mps = float(command.speed)
-          self.r2_gap_kph = max(0.0, (float(CS.out.vEgo) - command.speed) * 3.6)
-          self.v62_reference_reason = "hold_coordinated_absolute_reference"
-        else:
-          # Preserve the exact V6.0 release reference for an urgent-started
-          # cycle, which was deliberately excluded from the normal retune.
-          change = clip(-self.r2_gap_kph,
-                        -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
-          self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
-          command.speed = max(0.0, float(CS.out.vEgo) - self.r2_gap_kph / 3.6)
-          self.v62_reference_reason = "v60_release_fallback"
+        self.v63_recovery_active = True
+        command.speed = self._v63_recover_reference(CS.out.vEgo)
+        self.v62_release_reference_mps = float(command.speed)
+        self.r2_gap_kph = max(0.0, (float(CS.out.vEgo) - command.speed) * 3.6)
+        self.v62_reference_reason = "v63_neutral_release_recovery"
         command.is_accel = False
-        command.is_decel = True
+        command.is_decel = False
+
+      elif self.v63_recovery_active:
+        self.v62_phase = "HANDOFF"
+        command.speed = self._v63_recover_reference(CS.out.vEgo)
+        self.v62_release_reference_mps = float(command.speed)
+        self.r2_gap_kph = max(0.0, (float(CS.out.vEgo) - command.speed) * 3.6)
+        self.v62_reference_reason = "v63_neutral_handoff_recovery"
+        command.is_accel = False
+        command.is_decel = False
 
       self.v62_applied_gap_kph = max(0.0, (float(CS.out.vEgo) - float(command.speed)) * 3.6)
     else:
@@ -676,7 +702,14 @@ class LongitudinalController(BaseLongitudinalController):
       self.v62_prepare_reference_mps = None
       if frame >= self.r2_release_until_frame:
         self.v62_active_cycle = False
-        self.v62_release_reference_mps = None
-        self.v62_cycle_reference_mps = None
+        if not self.v63_recovery_active:
+          self.v62_release_reference_mps = None
+          self.v62_cycle_reference_mps = None
+    if self.v63_recovery_active and self.v63_recovery_complete and not self.handoff_pending:
+      self.v63_recovery_active = False
+      self.v63_recovery_reference_mps = None
+      self.v62_release_reference_mps = None
+      self.v62_cycle_reference_mps = None
     self.v62_command_reference_mps = float(command.speed)
     return command
+

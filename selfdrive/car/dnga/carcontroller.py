@@ -67,7 +67,8 @@ class CarController:
     """Final physical-brake acceleration veto for the selected controller.
 
     0x275 brake request plus 0x08C friction remain a hard physical-braking
-    acceleration veto. Raw torque request/actual channels have no authority.
+    acceleration veto. V6.3 also retains the controller's four-field
+    post-brake propulsion veto; those raw fields never size braking.
     """
     feedback = hybrid_feedback_snapshot(CS, frame)
     fresh, physical_braking = hybrid_brake_feedback_state(feedback)
@@ -89,7 +90,8 @@ class CarController:
       and not self.longitudinal.sng_armed
       and not self.longitudinal.stop_hold
       and self.longitudinal.sng_release_count == 0
-      and (self.longitudinal.r2_moving or frame < self.longitudinal.r2_release_until_frame)
+      and (self.longitudinal.r2_moving or self.longitudinal.v63_recovery_active or
+           frame < self.longitudinal.r2_release_until_frame)
     )
 
     if physical_braking:
@@ -103,11 +105,22 @@ class CarController:
     if not command.enabled:
       return command
 
-    if hydraulic or release_pump:
+    if hydraulic:
       command.is_accel = False
       command.is_decel = True
       if not moving_brake_phase:
         # Preserve prior SNG and legacy hydraulic CAN behavior.
+        command.speed = float(CS.out.vEgo)
+        self.longitudinal.speed_offset = 0.0
+    elif release_pump:
+      command.is_accel = False
+      if moving_brake_phase and self.longitudinal.v63_recovery_active:
+        # The moving V6.3 pump tail is an actuator-release phase.  Preserve its
+        # bounded target recovery and keep both 0x273 mode bits neutral.
+        command.is_decel = False
+      else:
+        # Preserve historical low-speed/SNG release behavior.
+        command.is_decel = True
         command.speed = float(CS.out.vEgo)
         self.longitudinal.speed_offset = 0.0
     elif not fresh or physical_braking or self.longitudinal.handoff_pending:
@@ -115,7 +128,8 @@ class CarController:
       # inherited HEV handoff and brake-feedback gates allow propulsion.
       command.is_accel = False
       command.is_decel = False
-      command.speed = float(CS.out.vEgo)
+      if not (moving_brake_phase and self.longitudinal.v63_recovery_active):
+        command.speed = float(CS.out.vEgo)
       self.longitudinal.speed_offset = 0.0
 
     return command
@@ -224,8 +238,8 @@ class CarController:
             getattr(CS, 'v61_camera_acc', None), command,
             feedback_state, float(CS.out.vEgo), rpm)
           comparison.update({
-            'diagnostic_schema': 4,
-            'candidate': 'V6.2-R4-live-ecu-test',
+            'diagnostic_schema': 5,
+            'candidate': 'V6.3',
             'before_interlock': before_interlock,
             'actuator_accel_request_mps2': float(actuators.accel),
             'a_ego_mps2': float(CS.out.aEgo),
@@ -256,6 +270,18 @@ class CarController:
             'plan_speed_count': len(getattr(self.longitudinal, 'plan_speeds', ())),
             'apply_brake_normalized': float(getattr(self.longitudinal, 'apply_brake', 0.0)),
             'handoff_pending': bool(self.longitudinal.handoff_pending),
+            'v63_recovery_active': bool(getattr(
+              self.longitudinal, 'v63_recovery_active', False)),
+            'v63_recovery_complete': bool(getattr(
+              self.longitudinal, 'v63_recovery_complete', False)),
+            'v63_recovery_reference_mps': getattr(
+              self.longitudinal, 'v63_recovery_reference_mps', None),
+            'v63_propulsion_feedback_fresh': bool(getattr(
+              self.longitudinal, 'v63_propulsion_feedback_fresh', False)),
+            'v63_propulsion_feedback_clear': bool(getattr(
+              self.longitudinal, 'v63_propulsion_feedback_clear', False)),
+            'v63_propulsion_feedback_positive': bool(getattr(
+              self.longitudinal, 'v63_propulsion_feedback_positive', False)),
             'hybrid_feedback': feedback_snapshot,
             'rpm_age_frames': rpm_age,
             'rpm_fresh': rpm_fresh,
@@ -269,7 +295,7 @@ class CarController:
             'sent_0x271_hex': bytes(brake_can[2]).hex(),
           })
           cloudlog.info(
-            'V62_R4_ECU_FEEDBACK %s',
+            'V63_ECU_FEEDBACK %s',
             json.dumps(comparison, sort_keys=True, separators=(',', ':')),
           )
         except Exception as exc:
@@ -283,3 +309,4 @@ class CarController:
     new_actuators = actuators.copy()
     new_actuators.steer = apply_steer / steer_max_interp
     return (new_actuators, can_sends)
+
