@@ -164,6 +164,9 @@ class LongitudinalController(BaseLongitudinalController):
     self.v63_recovery_active = False
     self.v63_recovery_complete = False
     self.v63_recovery_reference_mps = None
+    self.v63_propulsion_feedback_fresh = False
+    self.v63_propulsion_feedback_clear = False
+    self.v63_propulsion_feedback_positive = False
 
   def _v62_observe_plan(self, frame, plan):
     """Validate and retain the replayed planner point without using it as a target."""
