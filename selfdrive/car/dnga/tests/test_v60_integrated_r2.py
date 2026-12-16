@@ -62,7 +62,7 @@ P = SimpleNamespace(
   DECEL_GOVERNOR_CRITICAL_TTC=3.0,
   DECEL_DEADBAND=0.02,
   AEGO_FILTER_ALPHA=0.2,
-  URGENT_BRAKE_MAX=0.45,
+  URGENT_BRAKE_MAX=0.60,
   STOP_BRAKE_MAX=0.87,
   HIGHWAY_MIN_SPEED=8.0,
   HIGHWAY_BRAKE_CAP_MIN=0.25,
@@ -314,6 +314,33 @@ class V60V50ScalingTests(unittest.TestCase):
     self.tick(10)
     # Urgent V5 rate +0.015 (50 ms) is not replaced by comfort-only logic.
     self.assertAlmostEqual(self.ctrl.apply_brake, .135, places=6)
+
+  def test_production_urgent_brake_max_is_060(self):
+    tree = ast.parse((ROOT / "values.py").read_text())
+    params = next(node for node in tree.body
+                  if isinstance(node, ast.ClassDef) and node.name == "LongitudinalParams")
+    assignment = next(node for node in params.body
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == "URGENT_BRAKE_MAX"
+                              for target in node.targets))
+    self.assertEqual(ast.literal_eval(assignment.value), .60)
+
+  def test_urgent_authority_reaches_060_below_independent_speed_caps(self):
+    self.lead.urgent = True
+    self.plan.brake = 1.0
+    self.plan.accel = -1.0
+    for frame in range(5, 1005, 5):
+      self.tick(frame, pid=-1.0)
+    self.assertAlmostEqual(self.ctrl.apply_brake, .60, places=6)
+
+  def test_urgent_authority_still_obeys_high_speed_cap(self):
+    self.cs.out.vEgo = 35.0
+    self.lead.urgent = True
+    self.plan.brake = 1.0
+    self.plan.accel = -1.0
+    for frame in range(5, 1005, 5):
+      self.tick(frame, pid=-1.0)
+    self.assertAlmostEqual(self.ctrl.apply_brake, .52, places=6)
 
   def test_emergency_first_entry_is_demand_aware_and_bounded(self):
     self.lead.urgent = True
