@@ -88,7 +88,10 @@ class LongitudinalParams:
   URGENT_HARD_DECEL = 0.7
   URGENT_CLOSING_SPEED = 2.5
   URGENT_TTC = 7.0
-  URGENT_BRAKE_MAX = 0.45
+  # Controlled-course candidate. Raise sustained urgent authority while
+  # retaining the existing entry/ramp, speed envelopes, and the 0.75 pump
+  # transition as independent limits.
+  URGENT_BRAKE_MAX = 0.60
   PID_BRAKE_BLEND = 0.25
   PID_BRAKE_ALLOWANCE = 0.08
 
