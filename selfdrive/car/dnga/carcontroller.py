@@ -1,4 +1,5 @@
 import json
+from math import isfinite
 
 from common.numpy_fast import clip, interp
 from opendbc.can.packer import CANPacker
@@ -13,6 +14,7 @@ from selfdrive.car.dnga.dnga_hybrid_feedback import hybrid_brake_feedback_state,
 from selfdrive.car.dnga.longitudinal import (
   LongitudinalController,
   R2_MOVING_MIN_SPEED,
+  R2_TARGET_GAP_MAX_KPH,
   V62_TARGET_HORIZON_S,
 )
 from selfdrive.car.dnga.values import BrakeState, DBC, CarControllerParams
@@ -132,6 +134,20 @@ class CarController:
         command.speed = float(CS.out.vEgo)
       self.longitudinal.speed_offset = 0.0
 
+    # A neutral post-brake reference must not chase an unexplained rise beyond
+    # SET. Apply this after the mode interlock so READY preparation and the
+    # pump tail share the same boundary. Keep the existing 10.7 km/h maximum
+    # reference gap if SET changes suddenly while a cycle is in progress.
+    if (moving_brake_phase and not hydraulic and
+        self.longitudinal.v63_recovery_active and self.longitudinal.handoff_pending and
+        CS.out.canValid and isfinite(CS.out.cruiseState.speed) and
+        CS.out.cruiseState.speed > 0.0 and isfinite(CS.out.vEgo) and
+        CS.out.vEgo > CS.out.cruiseState.speed):
+      floor = max(0.0, CS.out.vEgo - R2_TARGET_GAP_MAX_KPH / 3.6)
+      command.speed = min(command.speed, max(CS.out.cruiseState.speed, floor))
+      command.is_accel = False
+      command.is_decel = False
+
     return command
 
   def update(
@@ -239,7 +255,7 @@ class CarController:
             feedback_state, float(CS.out.vEgo), rpm)
           comparison.update({
             'diagnostic_schema': 5,
-            'candidate': 'V6.3',
+            'candidate': 'v6.5',
             'before_interlock': before_interlock,
             'actuator_accel_request_mps2': float(actuators.accel),
             'a_ego_mps2': float(CS.out.aEgo),
@@ -282,6 +298,9 @@ class CarController:
               self.longitudinal, 'v63_propulsion_feedback_clear', False)),
             'v63_propulsion_feedback_positive': bool(getattr(
               self.longitudinal, 'v63_propulsion_feedback_positive', False)),
+            'r2_overspeed_counter': int(getattr(self.longitudinal, 'r2_overspeed_counter', 0)),
+            'r2_overspeed_brake_active': bool(getattr(
+              self.longitudinal, 'r2_overspeed_brake_active', False)),
             'hybrid_feedback': feedback_snapshot,
             'rpm_age_frames': rpm_age,
             'rpm_fresh': rpm_fresh,
