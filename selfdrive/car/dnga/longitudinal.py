@@ -1,11 +1,10 @@
-"""DNGA V6.3 evidence-based handoff candidate on the V6.0 R2 brake policy.
+"""DNGA V6.5 handoff and brake re-entry candidate on the V6.0 R2 brake policy.
 
 This is a single stateful controller. It inherits the existing DNGA
-longitudinal session/lead/stop-and-go/handoff handling. R4 leaves the V6.0
-0x271 hydraulic decision, magnitude, ramp and release timing unchanged. It
-coordinates the normal moving 0x273 reference across READY, BRAKING and
-RELEASE. The V5.0 coast-first arbitration is NOT invoked while R2 owns moving
-braking.
+longitudinal session/lead/stop-and-go/handoff handling. V6.5 coordinates the
+normal moving 0x273 reference across READY, BRAKING and RELEASE, and permits
+bounded 0x271 re-entry after a confirmed post-brake overspeed. The V5.0
+coast-first arbitration is not invoked while R2 owns moving braking.
 
 This source is for a controlled ECU-feedback test. It is not proof of physical
 braking, regenerative allocation, ECU acceptance, or road safety.
@@ -41,6 +40,12 @@ R2_GAP_STEP_DOWN_KPH = 0.35
 # only after a moving 0x271 brake cycle, with both 0x273 mode bits neutral.
 V63_RECOVERY_STEP_KPH = R2_GAP_STEP_DOWN_KPH
 V63_RECOVERY_EPS_KPH = 0.05
+R2_OVERSPEED_CONFIRM_COUNT = 3           # 0.15 s at the 20 Hz ACC command rate.
+R2_OVERSPEED_MIN_PID = -0.25              # Require downstream speed error as well as SET error.
+R2_OVERSPEED_MIN_AEGO = 0.10              # Only enter while still accelerating.
+R2_OVERSPEED_RELEASE_AEGO = -0.20         # Release when the car is slowing again.
+R2_OVERSPEED_MAX_WHEEL_ERROR = 0.50       # Reject a filtered/raw speed disagreement.
+R2_OVERSPEED_REQUEST_MAX = 0.20          # Bounded request; the existing speed/lead caps still apply.
 # Fitted to checksum-valid OEM bus-2 0x271/0x273 and CarState observations.
 # 1,047 BRAKING frames (8 Nov + 4 older rlogs), 8-80 km/h, 0.08-0.87
 # encoded strength. Mean absolute OEM ACC gap fit error: ~0.221 km/h.
@@ -167,6 +172,9 @@ class LongitudinalController(BaseLongitudinalController):
     self.v63_propulsion_feedback_fresh = False
     self.v63_propulsion_feedback_clear = False
     self.v63_propulsion_feedback_positive = False
+    self.r2_overspeed_counter = 0
+    self.r2_overspeed_brake_active = False
+    self.r2_overspeed_set_mps = None
 
   def _v62_observe_plan(self, frame, plan):
     """Validate and retain the replayed planner point without using it as a target."""
@@ -273,6 +281,8 @@ class LongitudinalController(BaseLongitudinalController):
     sng_domain = bool(v < R2_MOVING_MIN_SPEED or CS.out.standstill or
                       self.sng_armed or self.stop_hold or self.sng_release_count > 0)
     if sng_domain or not session.allowed:
+      self.r2_overspeed_counter = 0
+      self.r2_overspeed_brake_active = False
       self.r2_moving = False
       self.r2_authority = "v50_sng_or_inactive"
       self.r2_bridge_since_frame = -1000000
@@ -369,6 +379,42 @@ class LongitudinalController(BaseLongitudinalController):
       pid_extra = max(0.0, -apply_accel - plan.brake)
       raw_demand += min(P.PID_BRAKE_ALLOWANCE, P.PID_BRAKE_BLEND * pid_extra)
     demand = raw_demand if authorized or bridge else 0.0
+
+    # A post-brake HEV surge can outrun the PID target while the short-term
+    # planner trajectory still asks for positive acceleration. In that case
+    # the normal lead lookahead cannot re-enter braking until it turns negative.
+    # This narrowly scoped SET guard requires consistent wheel speed, a fresh
+    # trusted plan/lead and sustained acceleration above an unchanged SET. It
+    # never authorizes a generic e2e or unrelated no-lead braking request.
+    set_speed = float(CS.out.cruiseState.speed)
+    wheel_speed = float(getattr(CS.out, "vEgoRaw", float("nan")))
+    speed_valid = bool(getattr(CS.out, "canValid", False) and
+                       isfinite(wheel_speed) and abs(wheel_speed - v) <= R2_OVERSPEED_MAX_WHEEL_ERROR and
+                       isfinite(set_speed) and set_speed > 0.0)
+    set_changed = (self.r2_overspeed_set_mps is not None and
+                   abs(self.r2_overspeed_set_mps - set_speed) > 0.05)
+    if set_changed:
+      self.r2_overspeed_counter = 0
+      self.r2_overspeed_brake_active = False
+    self.r2_overspeed_set_mps = set_speed
+    overspeed_context = bool(session.allowed and plan.fresh and speed_valid and
+                             plan.source in ("cruise", "lead0", "lead1") and
+                             (lead_allowed if plan.has_lead else plan.source == "cruise") and
+                             v > set_speed + P.CRUISE_DECEL_MARGIN and
+                             apply_accel <= R2_OVERSPEED_MIN_PID and
+                             (self.v63_recovery_active or self.r2_overspeed_brake_active))
+    if self.r2_overspeed_brake_active:
+      self.r2_overspeed_brake_active = bool(
+        overspeed_context and float(CS.out.aEgo) > R2_OVERSPEED_RELEASE_AEGO)
+    elif (not set_changed and overspeed_context and self.handoff_pending and
+          float(CS.out.aEgo) >= R2_OVERSPEED_MIN_AEGO):
+      self.r2_overspeed_counter = min(self.r2_overspeed_counter + 1, R2_OVERSPEED_CONFIRM_COUNT)
+      self.r2_overspeed_brake_active = self.r2_overspeed_counter >= R2_OVERSPEED_CONFIRM_COUNT
+    else:
+      self.r2_overspeed_counter = 0
+    if self.r2_overspeed_brake_active:
+      overspeed_kph = max(0.0, (v - set_speed - P.CRUISE_DECEL_MARGIN) * CV.MS_TO_KPH)
+      demand = max(demand, min(R2_OVERSPEED_REQUEST_MAX, R2_FIRST_BRAKE + 0.025 * overspeed_kph))
     need_brake = bool(demand > P.DECEL_DEADBAND)
 
     # A completed brake releases into an 0.8 s READY/pump phase. Ignore
@@ -378,8 +424,8 @@ class LongitudinalController(BaseLongitudinalController):
       self.r2_normal_reentry_counter = 0
     elif not self.brake_active and frame < self.r2_release_until_frame:
       urgent_reentry = bool(
-        lead_allowed and
-        (emergency or (urgent and plan.brake >= P.URGENT_PLANNER_DECEL))
+        self.r2_overspeed_brake_active or
+        (lead_allowed and (emergency or (urgent and plan.brake >= P.URGENT_PLANNER_DECEL)))
       )
       if urgent_reentry:
         self.r2_normal_reentry_counter = 0
@@ -453,6 +499,9 @@ class LongitudinalController(BaseLongitudinalController):
       ))
 
     if need_brake:
+      # Each return of qualified braking demand interrupts the release count.
+      # The required ten release updates must be consecutive.
+      self.release_counter = 0
       if not self.brake_active:
         # A demand arriving after the prior release window is a new cycle. Do
         # not let a previous absolute hold constrain its independently bounded
