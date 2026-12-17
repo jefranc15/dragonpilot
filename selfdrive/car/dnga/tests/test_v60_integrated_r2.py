@@ -183,7 +183,7 @@ def module_under_test():
     stubs[name] = mod
   stubs["common.numpy_fast"].clip = clip
   stubs["common.numpy_fast"].interp = interp
-  stubs["selfdrive.config"].Conversions = SimpleNamespace(KPH_TO_MS=1.0 / 3.6)
+  stubs["selfdrive.config"].Conversions = SimpleNamespace(KPH_TO_MS=1.0 / 3.6, MS_TO_KPH=3.6)
 
   legacy = stubs["selfdrive.car.dnga.longitudinal_v50_legacy"]
   legacy.BrakeRequest = BrakeRequest
@@ -241,7 +241,7 @@ class V60V50ScalingTests(unittest.TestCase):
   def setUp(self):
     self.ctrl = self.module.LongitudinalController()
     self.cs = SimpleNamespace(out=SimpleNamespace(
-      vEgo=20.0, aEgo=-0.1, standstill=False,
+      vEgo=20.0, vEgoRaw=20.0, canValid=True, aEgo=-0.1, standstill=False,
       cruiseState=SimpleNamespace(speed=20.0)),
       op_distance_val=1)
     self.plan = SimpleNamespace(
@@ -414,6 +414,79 @@ class V60V50ScalingTests(unittest.TestCase):
     self.tick(205, pid=0.1)
     self.assertTrue(self.ctrl.brake_active)
     self.assertAlmostEqual(self.ctrl.apply_brake, max(.08, strength - .015))
+
+  def test_release_confirmations_are_consecutive(self):
+    self.tick(5)
+    self.plan.brake = 0.0
+    self.plan.accel = 0.0
+    self.plan.lead_lookahead_brake = 0.0
+    for frame in range(10, 25, 5):
+      self.assertTrue(self.tick(frame, pid=.1).hydraulic)
+    self.assertEqual(self.ctrl.release_counter, 3)
+    self.plan.brake = .20
+    self.plan.accel = -.20
+    self.assertTrue(self.tick(25).hydraulic)
+    self.assertEqual(self.ctrl.release_counter, 0)
+    self.plan.brake = 0.0
+    self.plan.accel = 0.0
+    for frame in range(30, 75, 5):
+      self.assertTrue(self.tick(frame, pid=.1).hydraulic)
+    self.assertEqual(self.ctrl.release_counter, 9)
+    self.assertFalse(self.tick(75, pid=.1).hydraulic)
+
+  def test_sustained_postrelease_overspeed_reenters_braking(self):
+    self.cs.out.vEgo = 13.4
+    self.cs.out.vEgoRaw = 13.4
+    self.cs.out.cruiseState.speed = 12.5
+    self.cs.out.aEgo = .55
+    self.ctrl.v63_recovery_active = True
+    self.ctrl.handoff_pending = True
+    self.plan.source = 'cruise'
+    self.plan.accel = .05
+    self.plan.brake = 0.0
+    self.plan.lead_lookahead_brake = 0.0
+    self.assertFalse(self.tick(5, pid=-.8).hydraulic)
+    self.assertFalse(self.tick(10, pid=-.8).hydraulic)
+    self.assertTrue(self.tick(15, pid=-.8).hydraulic)
+    self.assertAlmostEqual(self.ctrl.apply_brake, .08)
+    self.assertTrue(self.ctrl.r2_overspeed_brake_active)
+    self.assertTrue(self.tick(20, pid=-.8).hydraulic)
+    self.cs.out.aEgo = -.4
+    self.assertTrue(self.tick(25, pid=-.8).hydraulic)
+    self.assertFalse(self.ctrl.r2_overspeed_brake_active)
+
+  def test_overspeed_requires_valid_speed_fresh_plan_and_stable_set(self):
+    self.cs.out.vEgo = 13.4
+    self.cs.out.vEgoRaw = 13.4
+    self.cs.out.cruiseState.speed = 12.5
+    self.cs.out.aEgo = .5
+    self.plan.source = 'cruise'
+    self.plan.accel = .05
+    self.plan.brake = 0.0
+    self.plan.lead_lookahead_brake = 0.0
+    self.assertFalse(self.tick(5, pid=-.8).hydraulic)
+    self.ctrl.v63_recovery_active = True
+    self.ctrl.handoff_pending = True
+    self.cs.out.canValid = False
+    self.assertFalse(self.tick(10, pid=-.8).hydraulic)
+    self.cs.out.canValid = True
+    self.cs.out.vEgoRaw = 15.0
+    self.assertFalse(self.tick(15, pid=-.8).hydraulic)
+    self.cs.out.vEgoRaw = 13.4
+    self.plan.fresh = False
+    self.assertFalse(self.tick(20, pid=-.8).hydraulic)
+    self.plan.fresh = True
+    self.lead.relevant = False
+    self.assertFalse(self.tick(25, pid=-.8).hydraulic)
+    self.lead.relevant = True
+    self.assertFalse(self.tick(30, pid=-.8).hydraulic)
+    self.assertFalse(self.tick(35, pid=-.8).hydraulic)
+    self.cs.out.cruiseState.speed += 1.0 / 3.6
+    self.assertFalse(self.tick(40, pid=-.8).hydraulic)
+    self.assertEqual(self.ctrl.r2_overspeed_counter, 0)
+    self.session.allowed = False
+    self.assertFalse(self.tick(45, pid=-.8).hydraulic)
+    self.assertFalse(self.ctrl.r2_overspeed_brake_active)
 
   def test_sng_uses_same_controller_and_inherited_state(self):
     self.tick(5)
@@ -959,6 +1032,8 @@ class V60V50ScalingTests(unittest.TestCase):
                   and n.name == "_apply_brake_propulsion_interlock")
     namespace = {
       "R2_MOVING_MIN_SPEED": self.module.R2_MOVING_MIN_SPEED,
+      "R2_TARGET_GAP_MAX_KPH": self.module.R2_TARGET_GAP_MAX_KPH,
+      "isfinite": __import__("math").isfinite,
       "BrakeState": SimpleNamespace(HOLD=0x30, BRAKING=0x21, CREEPING=0x31),
       "hybrid_feedback_snapshot": lambda cs, fr: {},
       "hybrid_brake_feedback_state": lambda snapshot: (fresh, physical),
@@ -968,6 +1043,8 @@ class V60V50ScalingTests(unittest.TestCase):
     out = SimpleNamespace(
       vEgo=self.cs.out.vEgo if v_ego is None else v_ego,
       standstill=self.cs.out.standstill,
+      canValid=self.cs.out.canValid,
+      cruiseState=self.cs.out.cruiseState,
     )
     fake_car = SimpleNamespace(longitudinal=self.ctrl)
     return namespace["_apply_brake_propulsion_interlock"](
@@ -1019,6 +1096,44 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertAlmostEqual(result.speed, 19.7)
     self.assertFalse(result.is_accel)
     self.assertFalse(result.is_decel)
+
+  def test_postrelease_target_stops_at_set_through_release_and_ready(self):
+    self.cs.out.vEgo = 13.7
+    self.cs.out.cruiseState.speed = 12.5
+    self.ctrl.v63_recovery_active = True
+    self.ctrl.handoff_pending = True
+    for pump in (-.4, 0.0):
+      cmd = Command(speed=13.6, brake_state=0x01, pump=pump,
+                    is_accel=True, is_decel=False)
+      result = self._real_interlock(cmd, frame=105)
+      self.assertAlmostEqual(result.speed, 12.5)
+      self.assertFalse(result.is_accel)
+      self.assertFalse(result.is_decel)
+
+  def test_postrelease_target_obeys_gap_limit_after_set_change(self):
+    self.cs.out.vEgo = 20.0
+    self.cs.out.cruiseState.speed = 19.5
+    self.ctrl.v63_recovery_active = True
+    self.ctrl.handoff_pending = True
+    cmd = Command(speed=19.0, brake_state=0x01, pump=0.0,
+                  is_accel=True, is_decel=False)
+    result = self._real_interlock(cmd, frame=105)
+    self.assertAlmostEqual(result.speed, 19.0)
+    self.cs.out.cruiseState.speed = 10.0
+    cmd = Command(speed=19.0, brake_state=0x01, pump=0.0,
+                  is_accel=True, is_decel=False)
+    result = self._real_interlock(cmd, frame=110)
+    self.assertAlmostEqual(result.speed, 20.0 - self.module.R2_TARGET_GAP_MAX_KPH / 3.6)
+
+  def test_postrelease_target_does_not_follow_invalid_set(self):
+    self.cs.out.vEgo = 13.7
+    self.cs.out.cruiseState.speed = 0.0
+    self.ctrl.v63_recovery_active = True
+    self.ctrl.handoff_pending = True
+    cmd = Command(speed=13.4, brake_state=0x01, pump=0.0,
+                  is_accel=False, is_decel=False)
+    result = self._real_interlock(cmd, frame=105)
+    self.assertAlmostEqual(result.speed, 13.4)
 
   def test_integrated_interlock_neutralizes_postrelease_handoff(self):
     self.tick(5)
