@@ -242,7 +242,7 @@ class CarInterface(CarInterfaceBase):
 
   def apply(self, c, motion=None):
     hud_control = c.hudControl
-    candidate, _ = self.CC.update(
+    candidate, can_sends = self.CC.update(
       c.enabled,
       c.active,
       self.CS,
@@ -258,4 +258,4 @@ class CarInterface(CarInterfaceBase):
       self.dragonconf,
       motion=motion,
     )
-    return candidate
+    return candidate, can_sends
