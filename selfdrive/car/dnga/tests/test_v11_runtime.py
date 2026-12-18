@@ -1,4 +1,4 @@
-"""No-output v11 control path, without any vehicle or native CAN dependencies."""
+"""v11 control-path tests without any vehicle or native CAN dependencies."""
 import ast
 from pathlib import Path
 import runpy
@@ -260,7 +260,7 @@ class V11Runtime(unittest.TestCase):
     self.assertFalse(self.ctrl.handoff_pending)
     self.assertTrue(cmd.is_accel)
 
-  def test_actual_carcontroller_does_not_transmit(self):
+  def test_actual_carcontroller_returns_live_candidates(self):
     class A(NS):
       def copy(self):
         return A(**vars(self))
@@ -283,7 +283,8 @@ class V11Runtime(unittest.TestCase):
       for frame, active in ((10, True), (15, False)):
         feedback, tx = cc.update(True, active, self.cs, frame, A(accel=-.2, steer=.2),
                                  False, False, False, False, True, False, False, None, motion=self.resolve())
-        self.assertEqual(tx, [])
+        self.assertEqual(len(tx), 4 if active else 0)
+        self.assertEqual(tuple(tx), cc.last_candidate)
         self.assertEqual(feedback.accel, 0.)
         self.assertEqual(len(cc.last_candidate), 4 if active else 0)
 
@@ -292,7 +293,7 @@ class V11Runtime(unittest.TestCase):
       @staticmethod
       def get_std_params(candidate, fingerprint):
         return NS(lateralTuning=NS(init=lambda _: None, pid=NS()), lateralParams=NS(), longitudinalTuning=NS())
-    params = NS(SafetyModel=NS(noOutput=19), TransmissionType=NS(automatic=1), SteerControlType=NS(torque=1))
+    params = NS(SafetyModel=NS(noOutput=19, toyota=1), TransmissionType=NS(automatic=1), SteerControlType=NS(torque=1))
     car = dict(STD_CARGO_KG=136, scale_rot_inertia=lambda *a: 1,
                scale_tire_stiffness=lambda *a, **kw: (1, 1), gen_empty_fingerprint=dict,
                get_safety_config=lambda model: NS(safetyModel=model))
@@ -303,17 +304,17 @@ class V11Runtime(unittest.TestCase):
       env = runpy.run_path(str(DIR.parent / 'interface.py'))
     return env['CarInterface'](), env['CAR'].YARISCROSSHEV
 
-  def test_interface_is_read_only_and_discards_output(self):
+  def test_interface_forwards_output(self):
     ci, candidate = self.interface()
     params = ci.get_params(candidate)
-    self.assertTrue(params.dashcamOnly)
-    self.assertEqual([conf.safetyModel for conf in params.safetyConfigs], [19])
+    self.assertFalse(params.dashcamOnly)
+    self.assertEqual([conf.safetyModel for conf in params.safetyConfigs], [1])
     ci.frame, ci.CS, ci.dragonconf = 1, self.cs, None
     ci.CC = NS(update=lambda *a, **kw: (0, ['unexpected']))
     hud = NS(visualAlert=0, leftLaneVisible=False, rightLaneVisible=False, leadVisible=True,
              leftLaneDepart=False, rightLaneDepart=False)
     c = NS(enabled=True, active=True, actuators=NS(), cruiseControl=NS(cancel=False), hudControl=hud)
-    self.assertEqual(ci.apply(c, self.resolve()), (0, []))
+    self.assertEqual(ci.apply(c, self.resolve()), (0, ['unexpected']))
 
   def test_raw_speed_brake_and_gas_expire_and_reject_damage(self):
     ci, _ = self.interface()
