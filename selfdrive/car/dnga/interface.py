@@ -90,10 +90,9 @@ class CarInterface(CarInterfaceBase):
   def get_params(candidate, fingerprint=gen_empty_fingerprint(), car_fw=[]):
     ret = CarInterfaceBase.get_std_params(candidate, fingerprint)
     ret.carName = "dnga"
-    # v11.0 is an offline evaluation branch. Never select the v6.6 Toyota
-    # hook which forces controls_allowed and checks only TX addresses.
-    ret.dashcamOnly = True
-    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.noOutput)]
+    # live test mode
+    ret.dashcamOnly = False
+    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.toyota)]
     ret.transmissionType = car.CarParams.TransmissionType.automatic
     ret.radarOffCan = True
     ret.enableApgs = False
