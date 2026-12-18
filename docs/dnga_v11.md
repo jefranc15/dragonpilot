@@ -4,6 +4,52 @@ Base revision [v6.6](https://github.com/jefranc15/dragonpilot/tree/4b35b5938628e
 
 **Output is disabled.** DNGA selects dashcamOnly and noOutput. The car controller and interface return empty CAN lists, including for steering. The controller retains candidate packets in memory when exercised directly. In a standard boot, read-only controls skip apply, so this branch will not run live shadow control. Keep it separate from the running installation. No Panda firmware, model binary, MPC solver or steering tuning changes are included. The previous permissive Panda hook is still in the repository. The installed firmware and independent torque, brake and override limits have not been validated.
 
+## R2 · Brake timing validation
+
+R2 keeps the no-output gates and the R1 hybrid restart policy. It changes how the signed LongControl request is interpreted for moving brake entry. It leaves the model, planner, LongControl, brake caps, rate limits, release timers and Panda firmware unchanged.
+
+### Earlier evidence from LongControl
+
+The speed tracking term can be positive even after LongControl's delay-compensated acceleration (feedforward) has turned negative. R1 could keep requesting drive until the first points of the plan turned negative. R2 uses the same tick's feedforward with the current OP plan. A matched closing lead, negative planned acceleration across about 0.48 to 1.41 seconds, falling planned speeds and a 2.5-second speed below ego are required. The preview cannot act on a single negative acceleration point. If a lead is the limiting source and tracking is still positive, the new brake path also requires that measured deceleration is weaker than the feedforward request. Otherwise a corroborated falling trajectory can withhold drive.
+
+When LongControl already requests braking, the extra evidence can bridge a brief loss of the time-to-collision condition around 20 seconds. When a preview contributes, confirmation uses the same selected lead and plan source. Plan and radar timestamps and their underlying model timestamps must advance relative to the previous accepted observation. This accommodates asynchronous arrivals without counting the same observation twice. Protective requests retain priority.
+
+Preview alone is limited to the existing 0.08 first step. Ordinary demand, ongoing brake continuation, urgent conditions, the stop guard and SET correction retain their separate limits. Earlier entry changes the state of the existing ramp. Of the overlapping moving brake samples, 138 had a higher brake index, by at most 0.02. Peak index stayed at 0.60.
+
+### Recorded inputs
+
+Both revisions were evaluated on the same 34,522 updates, with 14,339 eligible moving samples. At all 66 moving updates using the new approach reasons, the recorded PID components reproduced the signed request within 0.0001 m/s² and the recorded controls message was within 1 ms of the paired CAN update. The plan timestamp was matched to the controls message. Replay uses fixed vehicle and lead observations and emulated target quantization.
+
+| Measure | [R1](https://github.com/jefranc15/dragonpilot/commit/fec1f5703cbbb7578ac7111c59d5e68fdc5f8d78) | R2 |
+| --- | ---: | ---: |
+| Moving starts | 51 | 51 |
+| Starts within one second of the preceding release | 5 | 5 |
+| Starts within two seconds | 15 | 15 |
+| v6.6 intervals without an overlapping brake | 11 | 10 |
+| v6.6 intervals with a later first brake | 21 | 19 |
+| Later by more than 0.5 seconds | 6 | 6 |
+| Longest difference | 1.659 s | 1.659 s |
+| v6.6 braking time absent from candidate | 38.92 s | 37.36 s |
+| Candidate braking outside v6.6 intervals | 4.96 s | 5.42 s |
+| v6.6 emergency samples retaining braking | 171 | 171 |
+
+Pairing the chronological starts within each recording, eight R2 starts moved earlier by 49 to 400 ms (median 277 ms). Each remained continuously braking into its paired R1 start. No R1 moving brake sample was lost. All eight changes occurred in the earlier recordings. The most recent recording retained the same moving brake starts. The acceleration flags, HOLD and creep samples stayed unchanged. There were no simultaneous moving brake and acceleration flags.
+
+**Remaining limits.** The longest difference is in the most recent recording. At its onset the measured acceleration was about −0.22 m/s² and OP's 2.5-second speed was 0.34 m/s above ego. The stop guard subsequently triggered. All ten unmatched intervals had positive signed LongControl requests throughout. In eight, the last planned speed stayed at or above ego throughout. Forcing a brake solely to reproduce the old start times would discard this evidence. These are differences from v6.6, not measured delays relative to a physical hazard.
+
+### Reproducible timing tests
+
+Run from the checkout root with Python 3 and NumPy. The test uses the repository's LongControl, PI controller, model time grid and Yaris Cross tuning, with substitute messaging and CAN dependencies.
+
+```sh
+python3 -B selfdrive/car/dnga/tests/test_v11_brake_timing.py -q
+python3 -B selfdrive/car/dnga/tests/test_v11_runtime.py -q
+```
+
+The timing suite includes 72 controlled trajectory cases, asynchronous and repeated messages, a selected lead change, cancellation of transient evidence, ordinary release cooldown and 120 emergency cases across speeds, lead selections, prior phases and all five ACC scheduling offsets. With a valid emergency braking plan, all 120 cases produced a brake candidate at the first scheduled ACC update, 0 to 40 ms after the synthetic input. This measures software scheduling only. It excludes perception, planning, transport, ECU and hydraulic latency.
+
+A separate test with critical closing geometry and a completely flat plan observed no positive acceleration and no hydraulic request until a negative plan arrived. This is an unresolved dependence on timely planner input. The tests cannot establish adequate stopping distance or comfort. Across eleven modules, 177 tests passed and one native CAN packer test was skipped.
+
 ## R1 · Brake timing and hybrid restart
 
 The initial v11.0 comparison below describes [8182a46](https://github.com/jefranc15/dragonpilot/commit/8182a46dd36f9735bf2e380d3bd5047b842856b9). R1 is also a **no-output experiment**. These results do not establish hardware safety or eliminate the reported surge.

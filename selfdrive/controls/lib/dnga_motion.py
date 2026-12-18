@@ -59,7 +59,7 @@ def from_controls(sm, car, requested, now_ns, force_slow=False, pid_terms=()):
     if len(speeds) != 17 or len(accels) != 17 or min(speeds) < -.001:
       return None
     # MPC solutions can undershoot zero by tiny amounts near a stop.
-    # Only the diagnostic reference uses the nonnegative speed samples.
+    # Clamp only this numerical noise before comparing planned speeds.
     turn = float(plan.visionTurnSpeed)
     v, target = car.vEgo, car.cruiseState.speed
     stationary_noise = car.standstill and 0 <= car.vEgoRaw < .01 and v >= -.1
@@ -98,8 +98,8 @@ def from_controls(sm, car, requested, now_ns, force_slow=False, pid_terms=()):
       cause = 'strong_plan'
 
     # A lead can constrain a later MPC point even with source=cruise.
-    # The sign of LongControl owns ordinary following. A plan envelope
-    # prevents speed-error spikes from generating unplanned brake authority.
+    # Bound ordinary tracking by the plan. A confirmed approach can
+    # require slowing before the signed tracking request turns negative.
     curve = source in ('turn', 'turnlimit')
     context = (matched or curve or source == 'limit' or force_slow or
                (source == 'cruise' and v > target + P.CRUISE_DECEL_MARGIN))
@@ -120,6 +120,22 @@ def from_controls(sm, car, requested, now_ns, force_slow=False, pid_terms=()):
                     and trend >= P.PLANNER_RELEASE and car.aEgo > P.DECEL_GOVERNOR_START
                     and (ttc <= P.LEAD_LOOKAHEAD_MAX_TTC or
                          (speeds[-1] < v and (source != 'cruise' or closing >= P.LEAD_LOOKAHEAD_MIN_CLOSING))))
+    # LongControl already anticipates the actuator delay. Its feedforward
+    # term can turn negative before the first two points of the plan do.
+    # Require a sustained fall over the delay horizon and a real shortfall
+    # against ego speed before using it. Never act on the PID term alone.
+    # Index 7 is about 0.48 s, inside the DNGA 0.40-0.50 s delay.
+    # Index 12 is 1.41 s and index 16 is 2.50 s. Use only the current
+    # controls tick. Missing terms disable this extra evidence.
+    feedforward = pid_terms[2] if len(pid_terms) == 3 else 0.
+    falling = (matched and source in ('lead0', 'lead1', 'cruise')
+               and closing >= P.LEAD_LOOKAHEAD_MIN_CLOSING
+               and car.aEgo > P.DECEL_GOVERNOR_START
+               and isfinite(feedforward) and feedforward < -P.DECEL_DEADBAND
+               and max(accels[7:13]) < -P.DECEL_DEADBAND
+               and speeds[7] > speeds[12] > speeds[-1] and speeds[-1] < v)
+    anticipated = (falling and source in ('lead0', 'lead1') and
+                   feedforward <= -P.PLANNER_RELEASE and car.aEgo > feedforward)
     accel, reason = 0., 'coast'
     if (cause != 'none' or fast) and (context or present):
       # Preserve early lead response even while speed-error feedback is positive.
@@ -132,8 +148,12 @@ def from_controls(sm, car, requested, now_ns, force_slow=False, pid_terms=()):
       # Ordinary two-plan entry and the existing re-entry and slew limits
       # still apply. Speed error cannot increase this request.
       accel, reason = -min(P.LEAD_LOOKAHEAD_TARGET_CAP, max(brake, trend)), 'closing_plan'
+    elif falling and requested < -P.DECEL_DEADBAND:
+      accel, reason = -min(-requested, -feedforward, preview), 'tracking_approach'
+    elif anticipated:
+      accel, reason = -min(-feedforward, preview), 'planned_approach'
     elif (requested > 0. and near >= P.ACCEL_ENTRY and v < target and
-          not force_slow and not (plan.hasLead and not present) and
+          not falling and not force_slow and not (plan.hasLead and not present) and
           not (source in ('lead0', 'lead1') and not matched)):
       accel, reason = requested, 'tracking_drive'
     # Once braking, do not release and then start a new cycle merely

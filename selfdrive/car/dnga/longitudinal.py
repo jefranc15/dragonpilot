@@ -139,7 +139,8 @@ class LongitudinalController(BaseLongitudinalController):
     self.restart_spent = False
     self.restart_hold = False
     self.entry_source = None
-    self.entry_model_stamp = -1
+    self.entry_observation = None
+    self.entry_paired = False
     self.in_sng = True
     self.last_plan_stamp = self.last_radar_stamp = -1
     self.new_plan = False
@@ -297,6 +298,11 @@ class LongitudinalController(BaseLongitudinalController):
     lead_allowed = motion.has_lead
     curve_allowed = motion.source in ('turn', 'turnlimit') and not lead_allowed
     demand = max(0., -motion.accel)
+    # Delay-compensated preview can start an ordinary brake, but never
+    # increase its strength beyond the initial step. Keep the existing
+    # continuation, stop guard, urgency and overspeed authority independent.
+    if motion.reason in ('tracking_approach', 'planned_approach'):
+      demand = min(demand, R2_FIRST_BRAKE)
     if self.brake_active:
       demand = max(demand, motion.continuation)
     # SET protection is local to recovery. Preserve hysteresis through the
@@ -340,12 +346,13 @@ class LongitudinalController(BaseLongitudinalController):
                    if lead_state.closing_speed >= P.LEAD_LOOKAHEAD_MIN_CLOSING else 0.)
     priority = urgent or motion.fast or guard.active or self.r2_overspeed_brake_active
     need_brake = demand > P.DECEL_DEADBAND
-    # A radar swap, a new selected lead, or an unrelated request must
-    # not complete a partially confirmed closing maneuver.
-    source = (motion.lead_index, motion.source) if motion.reason == 'closing_plan' else None
-    if self.entry_source != source:
+    # Keep consecutive slowing evidence when speed error crosses zero.
+    # Any preview-based pair must still use the same selected source.
+    paired = motion.reason in ('closing_plan', 'planned_approach', 'tracking_approach')
+    source = (motion.lead_index if motion.has_lead else -1, motion.source)
+    require_pair = paired or self.entry_paired
+    if require_pair and self.entry_source != source:
       self.r2_normal_reentry_counter = 0
-    self.entry_source = source
     # One counter for ordinary entry and re-entry. Duplicate messages are
     # never additional evidence. A real protective demand bypasses the dwell.
     in_tail = frame < self.r2_release_until_frame
@@ -356,8 +363,17 @@ class LongitudinalController(BaseLongitudinalController):
       self.r2_normal_reentry_counter = 0
       need_brake = False
     else:
-      if self.new_plan and (source is None or (self.new_radar and motion.model_stamp > self.entry_model_stamp)):
-        self.entry_model_stamp = motion.model_stamp
+      # Radar and plan can advance on alternate ticks. Count a new pair
+      # once both have advanced beyond the last accepted observation.
+      observation = (motion.stamp, motion.model_stamp, motion.radar_stamp, motion.radar_model_stamp)
+      if require_pair and self.r2_normal_reentry_counter:
+        independent = all(a > b for a, b in zip(observation, self.entry_observation))
+      else:
+        independent = self.new_plan
+      if independent:
+        self.entry_source = source
+        self.entry_paired = paired
+        self.entry_observation = observation
         self.r2_normal_reentry_counter = min(R2_NORMAL_REENTRY_CONFIRM_COUNT,
                                               self.r2_normal_reentry_counter + 1)
       need_brake = self.r2_normal_reentry_counter >= R2_NORMAL_REENTRY_CONFIRM_COUNT
