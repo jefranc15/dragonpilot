@@ -109,14 +109,29 @@ def from_controls(sm, car, requested, now_ns, force_slow=False, pid_terms=()):
     if curve:
       planned = max(planned, min(P.CURVE_MAX_DECEL, -min(accels[:P.CURVE_LOOKAHEAD_COUNT])
                                  * P.CURVE_LOOKAHEAD_WEIGHT))
+    # LongControl's speed error may still be positive while the trajectory
+    # bends down. Require an actual closing lead AND sustained slowing over
+    # multiple OP horizons, never just one negative acceleration sample.
+    # DP 0.8.13's 17 points use t = 10 * (index / 32) ** 2 seconds.
+    trend = (speeds[0] - speeds[12]) / (10. * (12. / 32.) ** 2)
+    closing_plan = (matched and source in ('cruise', 'lead0', 'lead1')
+                    and closing >= P.STOP_LEAD_MIN_CLOSING
+                    and brake > P.DECEL_DEADBAND and speeds[0] > speeds[7] > speeds[12]
+                    and trend >= P.PLANNER_RELEASE and car.aEgo > P.DECEL_GOVERNOR_START
+                    and (ttc <= P.LEAD_LOOKAHEAD_MAX_TTC or
+                         (speeds[-1] < v and (source != 'cruise' or closing >= P.LEAD_LOOKAHEAD_MIN_CLOSING))))
     accel, reason = 0., 'coast'
     if (cause != 'none' or fast) and (context or present):
       # Preserve early lead response even while speed-error feedback is positive.
       accel = -max(brake, preview if present and (fast or rapid or critical or emergency) else planned)
       reason = cause if cause != 'none' else 'fast_preview'
-    elif context and requested < 0. and planned > P.DECEL_DEADBAND:
+    elif context and requested < -P.DECEL_DEADBAND and planned > P.DECEL_DEADBAND:
       accel = max(requested, -planned)
       reason = 'tracking_brake'
+    elif closing_plan:
+      # Ordinary two-plan entry and the existing re-entry and slew limits
+      # still apply. Speed error cannot increase this request.
+      accel, reason = -min(P.LEAD_LOOKAHEAD_TARGET_CAP, max(brake, trend)), 'closing_plan'
     elif (requested > 0. and near >= P.ACCEL_ENTRY and v < target and
           not force_slow and not (plan.hasLead and not present) and
           not (source in ('lead0', 'lead1') and not matched)):

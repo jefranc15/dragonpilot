@@ -51,13 +51,13 @@ class V11Runtime(unittest.TestCase):
   def resolve(self, pid=-.2):
     return from_controls(self.sm, self.out, pid, self.now)
 
-  def tick(self, pid=-.2, fresh=True, active=True, enabled=True, cancel=False):
+  def tick(self, pid=-.2, fresh=True, active=True, enabled=True, cancel=False, stale=None):
     self.frame += 5
     self.now += 50000000
     if fresh:
       self.stamp()
     for suffix in ('275', '2c9', '12a', '125', '08c'):
-      setattr(self.cs, 'hybrid_feedback_rx_frame_' + suffix, self.frame)
+      setattr(self.cs, 'hybrid_feedback_rx_frame_' + suffix, self.frame if suffix != stale else -1000)
     cmd = self.ctrl.update(enabled, self.cs, self.frame, pid, cancel, True,
                            active=active, motion=self.resolve(pid))
     if cmd is not None:
@@ -339,6 +339,157 @@ class V11Runtime(unittest.TestCase):
     for _ in range(10):
       self.assertTrue(read(empty=True))
     self.assertFalse(read(empty=True))
+
+  def falling_trajectory(self):
+    self.plan.speeds = [12.15 - .125 * 10 * (k/32.)**2 for k in range(17)]
+    self.plan.accels = [-.125] * 17
+    self.first.dRel, self.first.vRel = 25., -.5
+
+  def test_speed_error_cannot_hide_sustained_closing_plan(self):
+    self.falling_trajectory()
+    self.assertEqual(self.tick(.23).brake_state, BrakeState.READY)
+    self.assertEqual(self.tick(.23, fresh=False).brake_state, BrakeState.READY)
+    cmd = self.tick(.23)
+    self.assertEqual(cmd.brake_state, BrakeState.BRAKING)
+    self.assertFalse(cmd.is_accel)
+    self.assertEqual(self.ctrl.motion.reason, 'closing_plan')
+    self.assertEqual(self.ctrl.motion.urgent, 'none')
+    self.assertAlmostEqual(self.ctrl.apply_brake, .08)
+
+  def test_closing_plan_rejects_one_dip_opening_and_no_lead(self):
+    self.falling_trajectory()
+    self.plan.speeds[7] = 12.5
+    for _ in range(4):
+      self.assertEqual(self.tick(.23).brake_state, BrakeState.READY)
+    self.falling_trajectory()
+    self.first.vRel = .1
+    for _ in range(4):
+      self.assertEqual(self.tick(.23).brake_state, BrakeState.READY)
+    self.first.status = False
+    for _ in range(4):
+      self.assertEqual(self.tick(.23).brake_state, BrakeState.READY)
+
+  def test_lead_selection_change_needs_new_confirmation(self):
+    self.falling_trajectory()
+    self.tick(.15)
+    self.plan.longitudinalPlanSource = 'lead1'
+    self.second.status, self.second.dRel, self.second.vRel = True, 28., -1.
+    self.assertEqual(self.tick(.15).brake_state, BrakeState.READY)
+    self.assertEqual(self.tick(.15).brake_state, BrakeState.BRAKING)
+
+  def test_closing_plan_cannot_set_urgent_or_bypass_new_emergency(self):
+    self.falling_trajectory()
+    self.tick(.23)
+    self.first.vRel, self.first.dRel = -6., 8.
+    self.plan.accels = [-1.2] * 17
+    self.assertEqual(self.tick(.2).brake_state, BrakeState.BRAKING)
+    self.assertEqual(self.ctrl.motion.urgent, 'emergency')
+
+  def prepare_restart(self):
+    self.plan.accels = [-.65] * 17
+    self.tick(-.65)
+    self.cs.hybrid_torque_request_raw_275 = 120
+    self.cs.hybrid_torque_actual_raw_2c9 = 120
+    self.cs.hybrid_torque_raw_12a = self.cs.hybrid_torque_raw_125 = 10
+    self.first.vRel = .5
+    self.plan.accels = [.12] * 17
+    self.plan.speeds = [12. + .12 * 10 * (k/32.)**2 for k in range(17)]
+    for _ in range(55):
+      cmd = self.tick(.2)
+      self.assertFalse(cmd.is_accel)
+      if self.ctrl.restart_count == 1:
+        break
+    self.assertEqual(self.ctrl.restart_state, 'limited')
+    self.assertEqual(self.ctrl.restart_count, 1)
+
+  def test_restricted_restart_needs_independent_evidence_and_caps_offset(self):
+    self.prepare_restart()
+    self.assertFalse(self.tick(.2, fresh=False).is_accel)
+    self.assertEqual(self.ctrl.restart_count, 1)
+    for _ in range(5):
+      self.assertFalse(self.tick(.2).is_accel)
+    for i in range(40):
+      cmd = self.tick(.2)
+      self.assertTrue(cmd.is_accel)
+      self.assertFalse(cmd.is_decel)
+      self.assertEqual(cmd.brake_state, BrakeState.READY)
+      self.assertEqual(self.ctrl.v62_phase, 'LIMITED_RESTART')
+      self.assertGreater(cmd.speed, self.out.vEgo)
+      self.assertLessEqual(cmd.speed, self.out.vEgo + min(.08, .004*(i+1)) + 1e-8)
+
+  def test_held_plan_does_not_advance_a_limited_ramp(self):
+    self.prepare_restart()
+    for _ in range(8):
+      previous = self.tick(.2)
+    self.assertTrue(previous.is_accel)
+    same = self.tick(.2, fresh=False)
+    self.assertTrue(same.is_accel)
+    self.assertAlmostEqual(previous.speed, same.speed)
+    self.assertFalse(self.tick(.2, fresh=False).is_accel)
+
+  def test_restricted_restart_aborts_and_never_pulses_on_a_retry(self):
+    self.prepare_restart()
+    for _ in range(8):
+      self.tick(.2)
+    self.assertTrue(self.ctrl.restart_limited)
+    self.out.aEgo = .3
+    self.assertFalse(self.tick(.2).is_accel)
+    self.out.aEgo = 0.
+    for _ in range(30):
+      self.assertFalse(self.tick(.2).is_accel)
+    self.assertTrue(self.ctrl.handoff_pending)
+    self.cs.hybrid_torque_request_raw_275 = self.cs.hybrid_torque_actual_raw_2c9 = 0
+    self.cs.hybrid_torque_raw_12a = self.cs.hybrid_torque_raw_125 = 0
+    for _ in range(5):
+      cmd = self.tick(.2)
+    self.assertTrue(cmd.is_accel)
+    self.assertFalse(self.ctrl.restart_limited)
+
+  def test_restricted_restart_revoked_on_adverse_input(self):
+    for cause in ('brake', 'friction', 'stale', 'rise', 'closing', 'set', 'negative_plan', 'override', 'sng'):
+      with self.subTest(cause=cause):
+        self.setUp()
+        self.prepare_restart()
+        for _ in range(8):
+          self.tick(.2)
+        self.assertTrue(self.ctrl.restart_limited)
+        if cause == 'brake':
+          self.cs.hybrid_brake_request_raw_275 = -300
+        if cause == 'friction':
+          self.cs.hybrid_friction_raw_08c = 1
+        if cause == 'rise':
+          self.cs.hybrid_torque_request_raw_275 = 175
+        if cause == 'closing':
+          self.first.vRel = -.4
+        if cause == 'set':
+          self.out.cruiseState.speed = self.out.vEgo
+        if cause == 'negative_plan':
+          self.plan.accels[10] = -.3
+        if cause == 'override':
+          self.out.gasPressed = True
+        if cause == 'sng':
+          self.out.vEgo = self.out.vEgoRaw = 5.
+        cmd = self.tick(.2, stale='125' if cause == 'stale' else None)
+        self.assertFalse(self.ctrl.restart_limited)
+        self.assertTrue(cmd is None or not cmd.is_accel)
+
+  def test_new_braking_interrupts_restricted_restart(self):
+    self.prepare_restart()
+    for _ in range(10):
+      self.tick(.2)
+    self.assertTrue(self.ctrl.restart_limited)
+    self.first.dRel, self.first.vRel = 6., -6.
+    self.plan.accels = [-1.]*17
+    cmd = self.tick(.2)
+    self.assertFalse(cmd.is_accel)
+    self.assertEqual(cmd.brake_state, BrakeState.BRAKING)
+
+  def test_corrupt_feedback_revokes_freshness_immediately(self):
+    from selfdrive.car.dnga.dnga_hybrid_feedback import apply_hybrid_feedback_frame, hybrid_feedback_snapshot
+    self.tick()
+    self.assertTrue(hybrid_feedback_snapshot(self.cs, self.frame)['fresh'])
+    self.assertFalse(apply_hybrid_feedback_frame(self.cs, self.frame, 0x275, bytes(8)))
+    self.assertFalse(hybrid_feedback_snapshot(self.cs, self.frame)['fresh'])
 
   def test_eco_lookup_lengths_and_high_speed(self):
     tree = ast.parse((ROOT / 'selfdrive/controls/lib/longitudinal_planner.py').read_text())

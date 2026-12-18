@@ -98,8 +98,8 @@ class CarController:
     """Final physical-brake acceleration veto for the selected controller.
 
     0x275 brake request plus 0x08C friction remain a hard physical-braking
-    acceleration veto. V6.3 also retains the controller's four-field
-    post-brake propulsion veto; those raw fields never size braking.
+    acceleration veto. The controller also checks four raw observations
+    during handoff. The limited candidate is for offline evaluation only.
     """
     feedback = hybrid_feedback_snapshot(CS, frame)
     fresh, physical_braking = hybrid_brake_feedback_state(feedback)
@@ -311,6 +311,9 @@ class CarController:
             'lead_relative_mps': motion.relative,
             'set_speed_mps': float(CS.out.cruiseState.speed),
             'encoded_target_kph': int.from_bytes(bytes(accel_can[2])[2:4], 'big') / 100.,
+            'restart_state': self.longitudinal.restart_state,
+            'restart_independent_samples': self.longitudinal.restart_count,
+            'restart_limited': self.longitudinal.restart_limited,
             'entry_confirmations': self.longitudinal.r2_normal_reentry_counter,
             'actuator_accel_request_mps2': float(actuators.accel),
             'a_ego_mps2': float(CS.out.aEgo),

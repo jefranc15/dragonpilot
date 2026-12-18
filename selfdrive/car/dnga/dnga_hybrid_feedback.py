@@ -2,14 +2,15 @@
 
 The engineering meaning of the raw torque-related fields is not yet
 Techstream-validated, so 0x275 torque request, 0x2C9, 0x12A, and 0x125 are
-used only as a conservative handoff veto. The separately observed brake-specific fields
+used to constrain handoff. The offline candidate evaluates a separate
+bounded restart for coherent positive readings. The separately observed brake-specific fields
 (0x275 brake request and 0x08C friction) may be used only as a physical-braking
 veto during brake-to-propulsion handoff. They never size hydraulic braking or
 shape the 0x273 target.
 """
 
 HYBRID_FEEDBACK_MAX_AGE_FRAMES = 25  # 0.25 s at the 100 Hz car loop
-HYBRID_TORQUE_RELEASE_MIN_RAW = -100  # legacy telemetry classification only
+HYBRID_TORQUE_RELEASE_MIN_RAW = -100  # legacy telemetry range
 HYBRID_TORQUE_RELEASE_MIN_11BIT = -8
 HYBRID_TORQUE_RELEASE_MAX_RAW = 1000
 HYBRID_TORQUE_RELEASE_MAX_11BIT = 82
@@ -22,7 +23,7 @@ HYBRID_FRICTION_CLEAR_MAX = 0  # 0x08C byte 2 stock handoff value
 # not size braking, request torque, or claim that any field is wheel torque.
 HYBRID_PROPULSION_CLEAR_MAX_RAW = 0
 HYBRID_PROPULSION_CLEAR_MAX_11BIT = 0
-HYBRID_ACTUAL_12A_MAX_ERROR = 400  # telemetry plausibility only
+HYBRID_ACTUAL_12A_MAX_ERROR = 400  # feedback plausibility
 HYBRID_12A_125_MAX_ERROR = 100
 
 
@@ -94,6 +95,9 @@ def apply_hybrid_feedback_frame(car_state, frame, addr, dat):
   """Decode one bus-1 frame into CarState and stamp its 100 Hz frame age."""
   decoded = decode_hybrid_feedback_frame(addr, dat)
   if decoded is None:
+    # An invalid new observation immediately revokes the previous one.
+    if addr in (0x275, 0x2C9, 0x12A, 0x125, 0x08C):
+      setattr(car_state, "hybrid_feedback_rx_frame_{:03x}".format(addr), -1000000)
     return False
   for field, value in decoded.items():
     setattr(car_state, field, value)
@@ -200,3 +204,29 @@ def hybrid_propulsion_feedback_state(snapshot):
   positive = bool(fresh and any(value > 0 for value in values))
   return bool(fresh), clear, positive
 
+
+
+def residual_values(snapshot):
+  return tuple(snapshot[k] for k in ('torque_request', 'torque_actual', 'torque_12a', 'torque_125'))
+
+
+def stable_residual(snapshot, anchor):
+  """Experimental classification in raw counts, never a calibrated torque.
+
+  Require four positive, mutually consistent channels. Limit disagreement
+  and total drift from the first qualifying observation to one tenth of the
+  existing telemetry band. A moving baseline could disguise a steady rise.
+  """
+  if not snapshot['fresh'] or not snapshot['consistent'] or not snapshot['torque_ramp_ready']:
+    return False
+  q, actual, a12, a125 = values = residual_values(snapshot)
+  raw = HYBRID_TORQUE_RELEASE_MAX_RAW // 10
+  small = HYBRID_TORQUE_RELEASE_MAX_11BIT // 10
+  if (min(values) <= 0 or abs(q - actual) > raw or abs(a12 - a125) > small
+      or snapshot['actual_12a_error'] > raw):
+    return False
+  # Also reject rapid growth from a small initial value. The paired
+  # signals are quantized at roughly 12:1 in these recordings.
+  return anchor is None or all(abs(v - base) <= min(limit, max(quantum, base / 4.))
+                               for v, base, limit, quantum in
+                               zip(values, anchor, (raw, raw, small, small), (12, 12, 1, 1)))

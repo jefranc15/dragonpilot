@@ -131,6 +131,15 @@ class LongitudinalController(BaseLongitudinalController):
   def _reset(self, frame, a_ego):
     super()._reset(frame, a_ego)
     self.motion = None
+    self.restart_state = "idle"
+    self.restart_count = 0
+    self.restart_sample = None
+    self.restart_anchor = None
+    self.restart_limited = False
+    self.restart_spent = False
+    self.restart_hold = False
+    self.entry_source = None
+    self.entry_model_stamp = -1
     self.in_sng = True
     self.last_plan_stamp = self.last_radar_stamp = -1
     self.new_plan = False
@@ -331,6 +340,12 @@ class LongitudinalController(BaseLongitudinalController):
                    if lead_state.closing_speed >= P.LEAD_LOOKAHEAD_MIN_CLOSING else 0.)
     priority = urgent or motion.fast or guard.active or self.r2_overspeed_brake_active
     need_brake = demand > P.DECEL_DEADBAND
+    # A radar swap, a new selected lead, or an unrelated request must
+    # not complete a partially confirmed closing maneuver.
+    source = (motion.lead_index, motion.source) if motion.reason == 'closing_plan' else None
+    if self.entry_source != source:
+      self.r2_normal_reentry_counter = 0
+    self.entry_source = source
     # One counter for ordinary entry and re-entry. Duplicate messages are
     # never additional evidence. A real protective demand bypasses the dwell.
     in_tail = frame < self.r2_release_until_frame
@@ -341,7 +356,8 @@ class LongitudinalController(BaseLongitudinalController):
       self.r2_normal_reentry_counter = 0
       need_brake = False
     else:
-      if self.new_plan:
+      if self.new_plan and (source is None or (self.new_radar and motion.model_stamp > self.entry_model_stamp)):
+        self.entry_model_stamp = motion.model_stamp
         self.r2_normal_reentry_counter = min(R2_NORMAL_REENTRY_CONFIRM_COUNT,
                                               self.r2_normal_reentry_counter + 1)
       need_brake = self.r2_normal_reentry_counter >= R2_NORMAL_REENTRY_CONFIRM_COUNT
@@ -628,9 +644,13 @@ class LongitudinalController(BaseLongitudinalController):
           self.v62_cycle_reference_mps = None
     if self.v63_recovery_active and self.v63_recovery_complete and not self.handoff_pending:
       self.v63_recovery_active = False
+      self.speed_offset = 0.
       self.v63_recovery_reference_mps = None
       self.v62_release_reference_mps = None
       self.v62_cycle_reference_mps = None
+    if self.restart_limited and command.is_accel:
+      self.v62_phase = "LIMITED_RESTART"
+      self.v62_reference_reason = "offline_bounded_restart"
     self.v62_command_reference_mps = float(command.speed)
     return command
 

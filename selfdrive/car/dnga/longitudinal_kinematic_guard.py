@@ -1,12 +1,7 @@
-"""DNGA V5.0 coast-first longitudinal policy.
+"""DNGA longitudinal input checks and brake-to-drive handoff.
 
-V5.0 keeps 0x273 neutral during coast and hydraulic braking, releases normal
-moving 0x271 braking into coast when measured/PID demand shows the car is
-already slowing enough, and removes the normal moving READY/pump release tail
-that V4.3.10 logs showed could keep RPM rising after hydraulic release.
-
-Brake-specific 0x275 word-0 plus 0x08C friction remain the hard propulsion
-veto. The four raw torque observations can also veto a pending restart.
+The v11 moving path evaluates an offline limited restart. Historical
+regression cases and low-speed operation retain the original all-clear gate.
 """
 
 from dataclasses import replace
@@ -14,7 +9,7 @@ from dataclasses import replace
 from common.numpy_fast import clip, interp
 from selfdrive.car.dnga.dnga_hybrid_feedback import (
   hybrid_brake_feedback_state,
-  hybrid_propulsion_feedback_state,
+  hybrid_propulsion_feedback_state, stable_residual, residual_values,
 )
 from selfdrive.car.dnga.longitudinal_op_only import LongitudinalController as OpenpilotOnlyLongitudinalController
 from selfdrive.car.dnga.values import BrakeState, CarControllerParams, LongitudinalParams as P
@@ -34,6 +29,10 @@ KINEMATIC_READY_AEGO_MIN = -0.20
 KINEMATIC_READY_AEGO_MAX = 0.15
 KINEMATIC_SURGE_AEGO = 0.25
 KINEMATIC_READY_COUNT = 3  # ~0.15 s at the 20 Hz DNGA ACC update rate
+# Experimental offline comparison. Require twice the observation window
+# and a narrower acceleration band for the positive residual hypothesis.
+LIMITED_READY_COUNT = 2 * KINEMATIC_READY_COUNT
+LIMITED_ENTRY_AEGO_MAX = 0.05
 
 
 class LongitudinalController(OpenpilotOnlyLongitudinalController):
@@ -160,7 +159,7 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
       CS, frame, session, apply_accel, hydraulic_plan, lead_state
     )
 
-  def _update_handoff_feedback(self, session, propulsion, brake):
+  def _update_handoff_feedback(self, session, propulsion, brake, CS=None, frame=None):
     """Gate propulsion after real braking until the HEV and chassis are calm."""
     brake_feedback_fresh, physical_braking = self._hybrid_brake_state(session)
     propulsion_feedback_fresh, propulsion_feedback_clear, propulsion_feedback_positive = (
@@ -174,6 +173,17 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
       self.kinematic_last_a_ego >= KINEMATIC_SURGE_AEGO
       and not propulsion.positive_agreement
     )
+
+    if CS is not None and self.motion is not None:
+      if not self.in_sng:
+        return self._moving_handoff(CS, frame, session, propulsion, release_active,
+                                    physical_braking, unexpected_surge)
+      if self.restart_limited:
+        self.handoff_pending = True
+        self.speed_offset = 0.
+      self.restart_limited = self.restart_hold = False
+      self.restart_state, self.restart_count = 'low_speed', 0
+      self.restart_sample = self.restart_anchor = None
 
     # Mild negative planner demand is COAST, not a brake event. Only commanded
     # 0x271/release activity, physical brake feedback, or an unexplained surge
@@ -224,6 +234,98 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
 
     propulsion.ramp_ready = not self.handoff_pending
 
+  def _moving_handoff(self, CS, frame, session, propulsion, releasing, physical, surge):
+    """Offline candidate only. Keep the all-clear rule for ordinary drive.
+
+    Compare three independent observations. Never grant a restart by timeout.
+    A stable, low positive residual can qualify only for the restricted
+    candidate, only after neutral recovery and while OP requests propulsion.
+    Any loss of eligibility puts the handoff back into neutral.
+    """
+    snapshot = session.feedback
+    was_limited = self.restart_limited
+    if releasing:
+      self.restart_spent = False
+    self.restart_limited = False
+    self.restart_hold = False
+    self.kinematic_ready_counter = self.handoff_ready_counter = 0
+    waiting = self.handoff_pending or was_limited or releasing or physical or surge
+    mode = 'idle'
+    out = CS.out
+    if not session.allowed:
+      mode = 'override'
+    elif releasing or physical:
+      mode = 'braking' if releasing else 'physical_brake'
+    elif surge:
+      mode = 'surge'
+    elif waiting:
+      if not snapshot['fresh'] or not snapshot['consistent']:
+        mode = 'invalid_feedback'
+      elif not propulsion.positive_agreement or self.motion.accel < P.ACCEL_ENTRY:
+        mode = 'no_drive_demand'
+      elif not KINEMATIC_READY_AEGO_MIN <= out.aEgo <= KINEMATIC_READY_AEGO_MAX:
+        mode = 'unsettled'
+      elif self.speed_offset < -P.SPEED_OFFSET_EPS or (self.v63_recovery_active and
+                                                        not self.v63_recovery_complete):
+        mode = 'recovering'
+      elif snapshot['propulsion_clear']:
+        mode = 'clear'
+      elif ((was_limited or (self.v63_recovery_active and not self.restart_spent))
+            and self._limited_restart_eligible(CS, frame, snapshot, propulsion, was_limited)):
+        mode = 'limited'
+      else:
+        mode = 'positive_veto'
+
+    self.handoff_pending = bool(waiting and session.enabled)
+    if mode != self.restart_state or mode not in ('clear', 'limited'):
+      self.restart_count = 0
+      self.restart_sample = self.restart_anchor = None
+    self.restart_state = mode
+    if mode in ('clear', 'limited'):
+      required = LIMITED_READY_COUNT if mode == 'limited' else KINEMATIC_READY_COUNT
+      sample = (self.motion.stamp, self.motion.radar_stamp, self.motion.model_stamp) + tuple(
+        frame - snapshot['ages'][key] for key in ('275', '2c9', '12a', '125', '08c'))
+      independent = self.restart_sample is None or all(a > b for a, b in zip(sample, self.restart_sample))
+      if independent:
+        self.restart_sample = sample
+        if mode == 'limited' and self.restart_anchor is None:
+          self.restart_anchor = residual_values(snapshot)
+        self.restart_count = min(required, self.restart_count + 1)
+      # A held, still-fresh plan cannot advance a ramp. Do not toggle
+      # drive mode just because the plan and CAN clocks differ by a tick.
+      if self.restart_count >= required:
+        self.restart_hold = was_limited and not independent
+        self.handoff_pending = False
+        self.restart_limited = mode == 'limited'
+        if self.restart_limited:
+          # If eligibility is lost, require fully clear feedback or an
+          # entirely new brake/release cycle. Never pulse on repeated retries.
+          self.restart_spent = True
+    if self.handoff_pending:
+      self.speed_offset = 0.
+      if was_limited and not releasing and session.allowed:
+        self.v63_recovery_active = True
+        self.v63_recovery_complete = False
+        self.v63_recovery_reference_mps = min(out.vEgo, out.cruiseState.speed)
+    propulsion.ramp_ready = not self.handoff_pending
+
+  def _limited_restart_eligible(self, CS, frame, snapshot, propulsion, continuing):
+    out = CS.out
+    if (out.standstill or out.vEgo < P.LOW_SPEED_MAX
+        or out.aEgo > (KINEMATIC_READY_AEGO_MAX if continuing else LIMITED_ENTRY_AEGO_MAX)
+        or max(snapshot['ages'].values()) > CarControllerParams.ACC_STEP
+        or frame - min(self.plan_frame, self.radar_frame) > CarControllerParams.ACC_STEP
+        or abs(out.vEgoRaw - out.vEgo) > P.CRUISE_DECEL_MARGIN
+        or max(out.vEgo, out.vEgoRaw) + P.LOW_SPEED_OFFSET_CAP >= out.cruiseState.speed
+        or frame < self.overshoot_block_until_frame or propulsion.engagement_guard
+        or self.motion.reason != 'tracking_drive' or self.motion.urgent != 'none'
+        or self.motion.fast or self.motion.relative < 0.
+        or min(self.motion.accels[:P.LEAD_LOOKAHEAD_COUNT]) < 0.
+        or self.motion.speeds[12] <= out.vEgo
+        or snapshot['brake_request'] != 0 or snapshot['friction'] != 0):
+      return False
+    return stable_residual(snapshot, self.restart_anchor)
+
   def _update_speed_offset(self, CS, frame, session, propulsion, plan, brake):
     """Keep 0x273 neutral for coast/brake; only positive propulsion gets offset."""
     if not session.allowed:
@@ -236,8 +338,8 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
 
     brake_feedback_fresh, physical_braking = self._hybrid_brake_state(session)
 
-    # 0x271 owns actual braking. 0x273 stays exactly at vEgo, so it does not
-    # request extra regen/engine braking on top of the hydraulic command.
+    # Do not accumulate a positive speed offset while braking. The moving
+    # reference is applied later by the HEV command builder.
     if brake.hydraulic or brake.release_pump or brake.sng_release:
       self.speed_offset = 0.0
       self.handoff_pending = True

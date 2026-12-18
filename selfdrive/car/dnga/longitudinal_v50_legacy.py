@@ -1134,7 +1134,7 @@ class LongitudinalController:
       self.near_set_coast_counter = 0
       propulsion.accel = apply_accel if apply_accel >= 0.0 else 0.0
 
-    self._update_handoff_feedback(session, propulsion, brake)
+    self._update_handoff_feedback(session, propulsion, brake, CS, frame)
     propulsion.blocked = (
       brake.hydraulic
       or brake.sng_release
@@ -1160,6 +1160,11 @@ class LongitudinalController:
     # Keep the most conservative prior moving lead cap, independent of bars.
     propulsion.accel_cap = (distance_profile(2)[2] if moving_request else
                             distance_profile(int(clip(getattr(CS, "op_distance_val", 1), 0, 2)))[2])
+    previous_offset = self.speed_offset
     self._update_speed_offset(CS, frame, session, propulsion, plan, brake)
+    if moving_request and self.restart_limited:
+      # The trial can only constrain an existing positive request.
+      step = 0. if self.restart_hold else P.ACCEL_OFFSET_STEP_UP
+      self.speed_offset = min(self.speed_offset, P.LOW_SPEED_OFFSET_CAP, max(0., previous_offset) + step)
     return self._build_command(CS, frame, session, plan, lead_state, brake, propulsion)
 
