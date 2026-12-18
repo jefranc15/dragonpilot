@@ -233,6 +233,10 @@ def module_under_test():
       spec.loader.exec_module(mod)
     finally:
       sys.modules.pop(spec.name, None)
+  # The retired decision rules remain available only to historical tests.
+  import runpy
+  fixture = runpy.run_path(str(ROOT / "tests" / "v66_policy.py"))
+  mod.LongitudinalController = fixture["historical"](mod.LongitudinalController, mod)
   return mod
 
 

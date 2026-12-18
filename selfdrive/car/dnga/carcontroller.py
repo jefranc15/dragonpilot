@@ -3,7 +3,6 @@ from math import isfinite
 
 from common.numpy_fast import clip, interp
 from opendbc.can.packer import CANPacker
-from selfdrive.car import make_can_msg
 from selfdrive.car.dnga.dngacan import (
   create_can_steer_command,
   dnga_create_accel_command,
@@ -16,20 +15,12 @@ from selfdrive.car.dnga.longitudinal import (
   R2_MOVING_MIN_SPEED,
   R2_TARGET_GAP_MAX_KPH,
   V63_RECOVERY_EPS_KPH,
+  V63_RECOVERY_STEP_KPH,
   V62_TARGET_HORIZON_S,
 )
 from selfdrive.car.dnga.values import BrakeState, DBC, CarControllerParams
 from selfdrive.car.dnga.stock_release_observer import compare as compare_stock_release
 from selfdrive.swaglog import cloudlog
-
-try:
-  from common.features import Features
-except ImportError:
-
-  class Features:
-    def has(self, feature_name):
-      return False
-
 
 def apply_dnga_steer_torque_limits(apply_torque, apply_torque_last, driver_torque, blinker_on, LIMITS):
   reduced_torque_mult = 10 if blinker_on else 1.5
@@ -59,15 +50,13 @@ class CarController:
     self.steer_rate_limited = False
     self.params = CarControllerParams(CP)
     self.packer = CANPacker(DBC[CP.carFingerprint]["pt"])
-    f = Features()
-    self.need_clear_engine = f.has("ClearCode")
     self.stock_ldw = False
     self.longitudinal = LongitudinalController()
     self.v62_last_log_signature = None
     self.v62_log_error_reported = False
 
   def _remember_sent_reference(self, command, CS, accel_data):
-    """Store the target encoded in the final 0x273, in meters/second."""
+    """Remember the packed candidate target. This is not an ECU acknowledgement."""
     moving = bool(command.enabled and CS.out.canValid and
                   not CS.out.standstill and isfinite(CS.out.vEgo) and
                   CS.out.vEgo >= R2_MOVING_MIN_SPEED and
@@ -76,6 +65,14 @@ class CarController:
                   not self.longitudinal.sng_armed and
                   not self.longitudinal.stop_hold and
                   self.longitudinal.sng_release_count == 0)
+    # Carry the encoded reference across a moving -> low speed transition
+    # only for a continuous 0x21 cycle. HOLD and CREEPING stay independent.
+    carry = (command.enabled and CS.out.canValid and not CS.out.standstill
+             and command.brake_state == BrakeState.BRAKING
+             and not (CS.out.gasPressed or CS.out.brakePressed)
+             and (moving or self.longitudinal.boundary_target is not None))
+    self.longitudinal.boundary_target = (int.from_bytes(bytes(accel_data)[2:4], 'big') / 360.
+                                         if carry and len(accel_data) == 8 else None)
     if not moving or len(accel_data) != 8:
       self.longitudinal.v66_last_sent_reference_mps = None
       self.longitudinal.v66_last_sent_was_braking = False
@@ -180,6 +177,11 @@ class CarController:
       command.is_accel = False
       command.is_decel = False
 
+    previous = getattr(self.longitudinal, 'boundary_target', None)
+    if (previous is not None and command.brake_state == BrakeState.BRAKING
+        and not CS.out.standstill and not (CS.out.gasPressed or CS.out.brakePressed)):
+      floor = max(0., CS.out.vEgo - R2_TARGET_GAP_MAX_KPH / 3.6)
+      command.speed = max(floor, min(command.speed, previous + V63_RECOVERY_STEP_KPH / 3.6))
     return command
 
   def update(
@@ -197,7 +199,10 @@ class CarController:
     left_lane_depart,
     right_lane_depart,
     dragonconf,
+    motion=None,
   ):
+    # Evaluation only. Keep the encoder testable without returning any CAN.
+    self.last_candidate = ()
     can_sends = []
     steer_max_interp = interp(CS.out.vEgo, self.params.STEER_BP, self.params.STEER_LIM_TORQ)
     steer_max_interp = max(1.0, steer_max_interp)
@@ -208,14 +213,15 @@ class CarController:
     )
     self.steer_rate_limited = new_steer != apply_steer and apply_steer != 0
     self.steer_rate_limited &= not CS.out.steeringPressed
-    if self.need_clear_engine:
-      can_sends.append(make_can_msg(2015, b"\x01\x04\x00\x00\x00\x00\x00\x00", 0))
     if frame % CarControllerParams.STEER_STEP == 0:
-      steer_req = (enabled or self.stock_ldw) and CS.lkas_latch
+      steer_req = bool(enabled and active and CS.out.canValid and CS.lkas_latch
+                       and not pcm_cancel_cmd and not CS.out.brakePressed)
       can_sends.append(
         create_can_steer_command(self.packer, apply_steer, steer_req, frame // CarControllerParams.STEER_STEP % 16)
       )
-    command = self.longitudinal.update(enabled, CS, frame, actuators.accel, pcm_cancel_cmd, lead)
+      self.last_steer = apply_steer if steer_req else 0
+    command = self.longitudinal.update(enabled, CS, frame, actuators.accel, pcm_cancel_cmd, lead,
+                                       active=active, motion=motion)
     if command is not None:
       # Diagnostic snapshot only; never feed these values back into control.
       before_interlock = None
@@ -287,9 +293,25 @@ class CarController:
             getattr(CS, 'v61_camera_acc', None), command,
             feedback_state, float(CS.out.vEgo), rpm)
           comparison.update({
-            'diagnostic_schema': 5,
-            'candidate': 'v6.6',
+            'diagnostic_schema': 6,
+            'candidate': 'v11.0',
             'before_interlock': before_interlock,
+            'transmitted': False,
+            'motion_reason': motion.reason,
+            'motion_mps2': motion.accel,
+            'plan_stamp': motion.stamp,
+            'radar_stamp': motion.radar_stamp,
+            'plan_model_stamp': motion.model_stamp,
+            'radar_model_stamp': motion.radar_model_stamp,
+            'plan_near_mps2': motion.plan_accel,
+            'pid_p_i_feedforward': motion.pid_terms,
+            'observed_lead_index': motion.lead_index,
+            'matched_lead': bool(motion.has_lead),
+            'lead_distance_m': motion.distance,
+            'lead_relative_mps': motion.relative,
+            'set_speed_mps': float(CS.out.cruiseState.speed),
+            'encoded_target_kph': int.from_bytes(bytes(accel_can[2])[2:4], 'big') / 100.,
+            'entry_confirmations': self.longitudinal.r2_normal_reentry_counter,
             'actuator_accel_request_mps2': float(actuators.accel),
             'a_ego_mps2': float(CS.out.aEgo),
             'r2_phase': getattr(self.longitudinal, 'r2_authority', None),
@@ -351,11 +373,11 @@ class CarController:
             'driver_brake_pressed': bool(CS.out.brakePressed),
             'driver_gas_pressed': bool(CS.out.gasPressed),
             'cruise_set_speed_mps': float(CS.cruise_speed),
-            'sent_0x273_hex': bytes(accel_can[2]).hex(),
-            'sent_0x271_hex': bytes(brake_can[2]).hex(),
+            'candidate_0x273_hex': bytes(accel_can[2]).hex(),
+            'candidate_0x271_hex': bytes(brake_can[2]).hex(),
           })
           cloudlog.info(
-            'V63_ECU_FEEDBACK %s',
+            'DNGA_V11_CANDIDATE %s',
             json.dumps(comparison, sort_keys=True, separators=(',', ':')),
           )
         except Exception as exc:
@@ -365,8 +387,9 @@ class CarController:
               cloudlog.warning('V62_R4_ECU_FEEDBACK_ERROR %r', exc)
             except Exception:
               pass
-    self.last_steer = apply_steer
+    self.last_candidate = tuple(can_sends)
     new_actuators = actuators.copy()
-    new_actuators.steer = apply_steer / steer_max_interp
-    return (new_actuators, can_sends)
+    new_actuators.steer = 0.
+    new_actuators.accel = 0.
+    return new_actuators, []
 

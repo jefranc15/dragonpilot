@@ -67,7 +67,12 @@ from selfdrive.car.dnga.longitudinal_v50_legacy import BrakeRequest, PropulsionS
 from selfdrive.car.dnga.values import BrakeState, LongitudinalParams as P
 
 
-class RuntimeController(LongitudinalController):
+import runpy
+fixture = runpy.run_path(str(Path(__file__).with_name('v66_policy.py')))
+Reference = fixture['historical'](LongitudinalController, sys.modules[LongitudinalController.__module__])
+
+
+class RuntimeController(Reference):
   """Feed signals while retaining the actual lead and inherited brake logic."""
   def __init__(self):
     super().__init__()

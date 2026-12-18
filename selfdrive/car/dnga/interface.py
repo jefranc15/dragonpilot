@@ -12,6 +12,7 @@ from selfdrive.car.dnga.values import CAR
 from selfdrive.car.dnga.dnga_hybrid_feedback import (
   apply_hybrid_feedback_frame,
   initialize_hybrid_feedback_state,
+  toyota_checksum_valid,
 )
 
 
@@ -89,8 +90,10 @@ class CarInterface(CarInterfaceBase):
   def get_params(candidate, fingerprint=gen_empty_fingerprint(), car_fw=[]):
     ret = CarInterfaceBase.get_std_params(candidate, fingerprint)
     ret.carName = "dnga"
-    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.toyota)]
-    ret.safetyConfigs[0].safetyParam = 1
+    # v11.0 is an offline evaluation branch. Never select the v6.6 Toyota
+    # hook which forces controls_allowed and checks only TX addresses.
+    ret.dashcamOnly = True
+    ret.safetyConfigs = [get_safety_config(car.CarParams.SafetyModel.noOutput)]
     ret.transmissionType = car.CarParams.TransmissionType.automatic
     ret.radarOffCan = True
     ret.enableApgs = False
@@ -106,8 +109,7 @@ class CarInterface(CarInterfaceBase):
 
     ret.enableGasInterceptor = False  # no physical gas interceptor
 
-    # V6.2-R4 evidence candidate uses the inherited V6.0 OP longitudinal
-    # controller with coordinated READY/BRAKING/RELEASE 0x273 references.
+    # Keep the planner schema available in replay. Controlsd stays read-only.
     ret.openpilotLongitudinalControl = True
 
     # CarState owns the software ACC MAIN/SET/RES latch and publishes the exact
@@ -137,7 +139,6 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalActuatorDelayUpperBound = 0.50
     else:
       ret.dashcamOnly = True
-      ret.safetyModel = car.CarParams.SafetyModel.noOutput
 
     ret.minEnableSpeed = -1
     ret.steerActuatorDelay = 0.30
@@ -163,9 +164,14 @@ class CarInterface(CarInterfaceBase):
         evt = log.Event.from_bytes(can_str)
         if evt.which() == "can":
           for msg in evt.can:
-            if msg.src == 1 and msg.address == 0x277:
+            if msg.src == 0 and msg.address in (0x1A0, 0x0A1):
+              valid = len(msg.dat) == 8 and toyota_checksum_valid(msg.address, msg.dat)
+              field = "speed_rx_frame" if msg.address == 0x1A0 else "brake_rx_frame"
+              setattr(self.CS, field, self.frame if valid else -1000000)
+            elif msg.src == 1 and msg.address == 0x277:
               dat = bytes(msg.dat)
-              if len(dat) >= 3:
+              self.CS.gas_rx_frame_277 = -1000000
+              if len(dat) == 8 and toyota_checksum_valid(msg.address, dat):
                 self.CS.gas_raw_277 = int.from_bytes(dat[1:3], "big")
                 self.CS.gas_rx_frame_277 = self.frame
 
@@ -183,7 +189,7 @@ class CarInterface(CarInterfaceBase):
               0x275,
               0x2C9,
             ):
-              # Read-only hybrid feedback retained for rlog analysis only.
+              # Feedback may veto propulsion during handoff.
               apply_hybrid_feedback_frame(self.CS, self.frame, msg.address, msg.dat)
 
             elif msg.src == 2 and msg.address == 0x271:
@@ -215,12 +221,17 @@ class CarInterface(CarInterfaceBase):
   def update(self, c, can_strings, dragonconf):
     self.dragonconf = dragonconf
 
+    self.frame += 1
     self._update_raw_can(can_strings)
 
     self.cp.update_strings(can_strings)
 
     ret = self.CS.update(self.cp)
-    ret.canValid = self.cp.can_valid
+    # The bundled parser ignores frequency checks. Independently expire the
+    # primary speed and pedal sources after 100 ms at the 100 Hz car rate.
+    stamps = [getattr(self.CS, key, -1000000) for key in
+              ("speed_rx_frame", "brake_rx_frame", "gas_rx_frame_277")]
+    ret.canValid = self.cp.can_valid and all(0 <= self.frame - t <= 10 for t in stamps)
     ret.steeringRateLimited = self.CC.steer_rate_limited if self.CC is not None else False
     ret.steeringRateLimited &= self.CS.lkas_rdy
 
@@ -230,9 +241,9 @@ class CarInterface(CarInterfaceBase):
     self.CS.out = ret.as_reader()
     return self.CS.out
 
-  def apply(self, c):
+  def apply(self, c, motion=None):
     hud_control = c.hudControl
-    can_sends = self.CC.update(
+    candidate, _ = self.CC.update(
       c.enabled,
       c.active,
       self.CS,
@@ -246,6 +257,6 @@ class CarInterface(CarInterfaceBase):
       hud_control.leftLaneDepart,
       hud_control.rightLaneDepart,
       self.dragonconf,
+      motion=motion,
     )
-    self.frame += 1
-    return can_sends
+    return candidate, []

@@ -6,7 +6,7 @@ already slowing enough, and removes the normal moving READY/pump release tail
 that V4.3.10 logs showed could keep RPM rising after hydraulic release.
 
 Brake-specific 0x275 word-0 plus 0x08C friction remain the hard propulsion
-veto. Raw torque-related 0x275/0x2C9/0x12A/0x125 values remain logging-only.
+veto. The four raw torque observations can also veto a pending restart.
 """
 
 from dataclasses import replace
@@ -302,26 +302,59 @@ class LongitudinalController(OpenpilotOnlyLongitudinalController):
 
     return command
 
-  def update(self, enabled, CS, frame, accel, pcm_cancel_cmd, lead):
-    self.kinematic_last_a_ego = float(CS.out.aEgo)
-    apply_accel = clip(accel, -3.0, 1.5)
-    engagement_edge = enabled and not self.prev_enabled
-    if engagement_edge:
-      self._reset(frame, float(CS.out.aEgo))
+  def update(self, enabled, CS, frame, accel, pcm_cancel_cmd, lead, active=False, motion=None):
+    """Evaluate a controls snapshot. A missing input never reuses a prior request."""
+    out = CS.out
+    permitted = (enabled and active and out.canValid and out.cruiseState.enabled
+                 and not (pcm_cancel_cmd or out.brakePressed)
+                 and motion is not None and motion.requested == accel
+                 and motion.stamp >= self.last_plan_stamp and motion.radar_stamp >= self.last_radar_stamp)
+    if not permitted:
+      if self.prev_enabled:
+        self._reset(frame, 0.)
+      self.prev_enabled = False
+      return None
+    self.kinematic_last_a_ego = float(out.aEgo)
+    if not self.prev_enabled:
+      self._reset(frame, self.kinematic_last_a_ego)
       self.block_brake_until_frame = frame + 50
       self.low_speed_guard_until_frame = frame + P.LOW_SPEED_ENGAGEMENT_GUARD_FRAMES
-      self.kinematic_ready_counter = 0
-      self.coast_release_counter = 0
-    self.prev_enabled = enabled
-
+    self.prev_enabled = True
     if frame % CarControllerParams.ACC_STEP:
       return None
 
-    self._update_messages(frame)
+    self.new_plan = motion.stamp > self.last_plan_stamp
+    self.new_radar = motion.radar_stamp > self.last_radar_stamp
+    self.motion = motion
+    if self.new_plan:
+      self.last_plan_stamp, self.plan_frame = motion.stamp, frame
+    if self.new_radar:
+      self.last_radar_stamp, self.radar_frame = motion.radar_stamp, frame
+    if frame - min(self.plan_frame, self.radar_frame) > 10:
+      self._reset(frame, 0.)
+      self.prev_enabled = False
+      return None
+    self.plan_source, self.plan_has_lead = motion.source, motion.has_lead
+    self.plan_turn_speed, self.plan_speeds = motion.turn_speed, motion.speeds
+    self.plan_accel, self.plan_accel_next = motion.accels[:2]
+    self.plan_lead_accel = min(motion.accels[:P.LEAD_LOOKAHEAD_COUNT])
+    self.plan_curve_accel = min(motion.accels[:P.CURVE_LOOKAHEAD_COUNT])
+    # Only the already selected observation is retained for stop guard / SNG.
+    self.lead0_status = motion.has_lead and motion.source != 'lead1'
+    self.lead1_status = motion.has_lead and motion.source == 'lead1'
+    self.lead0_drel = self.lead1_drel = motion.distance
+    self.lead0_vrel = self.lead1_vrel = motion.relative
+    apply_accel = clip(accel, -3.0, 1.5)
     plan = self._get_plan(frame, apply_accel)
-    lead_state = self._update_lead(CS, frame, lead, plan)
+    lead_state = self._update_lead(CS, frame, motion.has_lead, plan)
     session = self._update_session(enabled, CS, frame, pcm_cancel_cmd)
     brake = self._update_hydraulic(CS, frame, session, apply_accel, plan, lead_state)
     self._encode_brake(CS, session.enabled, brake)
-    return self._update_propulsion(CS, frame, session, apply_accel, plan, lead_state, brake)
-
+    command = self._update_propulsion(CS, frame, session, apply_accel, plan, lead_state, brake)
+    if out.gasPressed:
+      # Let inherited low-speed state observe the override, never propose
+      # a command or carry a target through the driver's intervention.
+      self.boundary_target = self.v66_last_sent_reference_mps = None
+      self.v66_last_sent_was_braking = False
+      return None
+    return command

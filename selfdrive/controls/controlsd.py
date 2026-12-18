@@ -637,7 +637,15 @@ class Controls:
 
     if not self.read_only and self.initialized:
       # send car controls over can
-      self.last_actuators, can_sends = self.CI.apply(CC)
+      if self.CP.carName == "dnga":
+        from selfdrive.controls.lib.dnga_motion import from_controls
+        motion = from_controls(self.sm, CS, actuators.accel, int(sec_since_boot() * 1e9),
+                               self.state == State.softDisabling or
+                               (not self.dp_jetson and self.sm['driverMonitoringState'].awarenessStatus < 0.),
+                               pid_terms=(self.LoC.pid.p, self.LoC.pid.i, self.LoC.pid.f))
+        self.last_actuators, can_sends = self.CI.apply(CC, motion=motion)
+      else:
+        self.last_actuators, can_sends = self.CI.apply(CC)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
       CC.actuatorsOutput = self.last_actuators
 

@@ -1,8 +1,8 @@
 """DNGA hybrid/brake feedback decoding.
 
 The engineering meaning of the raw torque-related fields is not yet
-Techstream-validated, so 0x275 torque request, 0x2C9, 0x12A, and 0x125 remain
-logging/diagnostic inputs only. The separately observed brake-specific fields
+Techstream-validated, so 0x275 torque request, 0x2C9, 0x12A, and 0x125 are
+used only as a conservative handoff veto. The separately observed brake-specific fields
 (0x275 brake request and 0x08C friction) may be used only as a physical-braking
 veto during brake-to-propulsion handoff. They never size hydraulic braking or
 shape the 0x273 target.
