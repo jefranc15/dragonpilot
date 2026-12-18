@@ -201,7 +201,7 @@ class CarController:
     dragonconf,
     motion=None,
   ):
-    # Evaluation only. Keep the encoder testable without returning any CAN.
+    # Live test path: build candidate CAN and return it to the car interface.
     self.last_candidate = ()
     can_sends = []
     steer_max_interp = interp(CS.out.vEgo, self.params.STEER_BP, self.params.STEER_LIM_TORQ)
@@ -296,7 +296,7 @@ class CarController:
             'diagnostic_schema': 6,
             'candidate': 'v11.0',
             'before_interlock': before_interlock,
-            'transmitted': False,
+            'transmitted': True,
             'motion_reason': motion.reason,
             'motion_mps2': motion.accel,
             'plan_stamp': motion.stamp,
@@ -394,5 +394,5 @@ class CarController:
     new_actuators = actuators.copy()
     new_actuators.steer = 0.
     new_actuators.accel = 0.
-    return new_actuators
+    return new_actuators, can_sends
 
