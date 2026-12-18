@@ -285,7 +285,12 @@ class V11Runtime(unittest.TestCase):
                                  False, False, False, False, True, False, False, None, motion=self.resolve())
         self.assertEqual(len(tx), 4 if active else 0)
         self.assertEqual(tuple(tx), cc.last_candidate)
-        self.assertEqual(feedback.accel, 0.)
+        if active:
+          self.assertAlmostEqual(feedback.accel, -.2)
+          self.assertGreater(feedback.steer, 0.)
+        else:
+          self.assertEqual(feedback.accel, 0.)
+          self.assertEqual(feedback.steer, 0.)
         self.assertEqual(len(cc.last_candidate), 4 if active else 0)
 
   def interface(self):
