@@ -394,5 +394,5 @@ class CarController:
     new_actuators = actuators.copy()
     new_actuators.steer = 0.
     new_actuators.accel = 0.
-    return new_actuators, []
+    return new_actuators
 
