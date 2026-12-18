@@ -1,7 +1,7 @@
-"""DNGA V6.5 handoff and brake re-entry candidate on the V6.0 R2 brake policy.
+"""DNGA V6.6 handoff and brake re-entry candidate on the V6.0 R2 brake policy.
 
 This is a single stateful controller. It inherits the existing DNGA
-longitudinal session/lead/stop-and-go/handoff handling. V6.5 coordinates the
+longitudinal session/lead/stop-and-go/handoff handling. V6.6 coordinates the
 normal moving 0x273 reference across READY, BRAKING and RELEASE, and permits
 bounded 0x271 re-entry after a confirmed post-brake overspeed. The V5.0
 coast-first arbitration is not invoked while R2 owns moving braking.
@@ -16,8 +16,8 @@ from math import isfinite
 from common.numpy_fast import clip, interp
 from selfdrive.config import Conversions as CV
 from selfdrive.car.dnga.longitudinal_v50_legacy import (
-  BrakeRequest, curve_brake_cap, distance_profile,
-  high_speed_brake_cap, low_speed_brake_cap, progressive_brake_cap,
+  BrakeRequest, curve_brake_cap,
+  high_speed_brake_cap, low_speed_brake_cap,
   stop_guard_brake_cap,
 )
 from selfdrive.car.dnga.longitudinal_kinematic_guard import LongitudinalController as BaseLongitudinalController
@@ -43,9 +43,9 @@ V63_RECOVERY_EPS_KPH = 0.05
 R2_OVERSPEED_CONFIRM_COUNT = 3           # 0.15 s at the 20 Hz ACC command rate.
 R2_OVERSPEED_MIN_PID = -0.25              # Require downstream speed error as well as SET error.
 R2_OVERSPEED_MIN_AEGO = 0.10              # Only enter while still accelerating.
-R2_OVERSPEED_RELEASE_AEGO = -0.20         # Release when the car is slowing again.
 R2_OVERSPEED_MAX_WHEEL_ERROR = 0.50       # Reject a filtered/raw speed disagreement.
-R2_OVERSPEED_REQUEST_MAX = 0.20          # Bounded request; the existing speed/lead caps still apply.
+R2_OVERSPEED_REQUEST_MAX = 0.20          # Bounded corrective request; speed/guard ceilings still apply.
+R2_OVERSPEED_EXIT_MARGIN = 0.0           # Complete one correction at SET, then allow re-arming.
 # Fitted to checksum-valid OEM bus-2 0x271/0x273 and CarState observations.
 # 1,047 BRAKING frames (8 Nov + 4 older rlogs), 8-80 km/h, 0.08-0.87
 # encoded strength. Mean absolute OEM ACC gap fit error: ~0.221 km/h.
@@ -88,17 +88,18 @@ def v62_plan_reference_mps(speeds):
   return float(interp(V62_TARGET_HORIZON_S, V62_PLAN_TIMES, values))
 
 
-def r2_brake_cap(v_ego, *, curve, urgent, guard_active, lead_cap):
-  """Reuse the V5.0 speed/lead/curve/stop-guard braking envelopes."""
+def r2_brake_cap(v_ego, *, curve, guard_active):
+  """Keep brake authority independent of moving lead urgency.
+
+  Demand and the rate limiter still determine the requested brake index.
+  Curve and stop-guard envelopes, and the absolute speed ceilings, remain.
+  """
   if curve:
     return curve_brake_cap(v_ego)
   if guard_active:
     return stop_guard_brake_cap(v_ego)
-  if urgent:
-    return min(P.STOP_BRAKE_MAX, P.URGENT_BRAKE_MAX,
-               low_speed_brake_cap(v_ego), high_speed_brake_cap(v_ego))
-  cap = min(lead_cap, progressive_brake_cap(v_ego)) if v_ego >= P.HIGHWAY_MIN_SPEED else lead_cap
-  return min(cap, low_speed_brake_cap(v_ego), high_speed_brake_cap(v_ego))
+  return min(P.STOP_BRAKE_MAX, P.URGENT_BRAKE_MAX,
+             low_speed_brake_cap(v_ego), high_speed_brake_cap(v_ego))
 
 
 def r2_stock_acc_gap_kph(v_kph, brake_strength):
@@ -175,6 +176,13 @@ class LongitudinalController(BaseLongitudinalController):
     self.r2_overspeed_counter = 0
     self.r2_overspeed_brake_active = False
     self.r2_overspeed_set_mps = None
+    self.r2_preview_entry_counter = 0
+    self.r2_preview_history = 0
+    self.r2_weak_demand_counter = 0
+    self.v66_last_sent_reference_mps = None
+    self.v66_last_sent_was_braking = False
+    self.v66_urgent_reason = "none"
+    self.v66_fast_preview = False
 
   def _v62_observe_plan(self, frame, plan):
     """Validate and retain the replayed planner point without using it as a target."""
@@ -283,6 +291,11 @@ class LongitudinalController(BaseLongitudinalController):
     if sng_domain or not session.allowed:
       self.r2_overspeed_counter = 0
       self.r2_overspeed_brake_active = False
+      self.r2_preview_entry_counter = 0
+      self.r2_preview_history = 0
+      self.r2_weak_demand_counter = 0
+      self.v66_urgent_reason = "none"
+      self.v66_fast_preview = False
       self.r2_moving = False
       self.r2_authority = "v50_sng_or_inactive"
       self.r2_bridge_since_frame = -1000000
@@ -297,7 +310,34 @@ class LongitudinalController(BaseLongitudinalController):
 
     # R2 no longer consults V5.0's moving lead->coast->hydraulic gate, coast
     # handoff counter, normal reentry timer, or independent R2 shadow object.
-    lead_allowed = bool(lead_state.relevant and lead_state.status and plan.has_lead)
+    # The inherited lead_state.urgent means only that the lead has been seen
+    # for three updates. It is not evidence of urgency. Keep inherited lead
+    # classification unchanged for SNG, and classify moving urgency here.
+    radar_age = frame - int(getattr(self, "radar_frame", -1000000))
+    valid_lead_geometry = bool(
+      plan.fresh and plan.has_lead and lead_state.status and
+      (lead_state.visible or plan.source in ("lead0", "lead1")) and
+      getattr(CS.out, "canValid", False) and
+      0 <= radar_age <= P.RADAR_MAX_AGE_FRAMES and
+      isfinite(lead_state.distance) and lead_state.distance > 0.0 and
+      isfinite(lead_state.closing_speed) and isfinite(lead_state.ttc)
+    )
+    rapid_closing = bool(valid_lead_geometry and
+                         lead_state.closing_speed >= P.URGENT_CLOSING_SPEED and
+                         lead_state.ttc <= P.URGENT_TTC)
+    emergency = bool(valid_lead_geometry and
+                     lead_state.closing_speed >= P.EMERGENCY_CLOSING_SPEED and
+                     lead_state.ttc <= P.EMERGENCY_TTC and
+                     plan.brake >= P.EMERGENCY_PLANNER_BRAKE)
+    critical = bool(valid_lead_geometry and
+                    lead_state.closing_speed >= P.DECEL_GOVERNOR_CRITICAL_CLOSING and
+                    lead_state.ttc <= P.DECEL_GOVERNOR_CRITICAL_TTC)
+    early_strong_plan = bool(valid_lead_geometry and
+                             plan.brake >= P.URGENT_PLANNER_DECEL)
+    # A newly detected, fresh, rapidly closing lead may be acted on before the
+    # ordinary ten-sample trust counter, with affirmative planner demand.
+    lead_allowed = bool((lead_state.relevant and lead_state.status and plan.has_lead) or
+                        rapid_closing or emergency or critical or early_strong_plan)
     # A tiny future acceleration dip or one-frame turn/cruise flicker must
     # not initiate hydraulic braking. Some older 0.8.13 logs expose an
     # invalid/zero visionTurnSpeed even when source=turn. In that case
@@ -349,17 +389,13 @@ class LongitudinalController(BaseLongitudinalController):
     else:
       self.r2_bridge_since_frame = -1000000
 
-    urgent = bool(
-      lead_state.urgent or
-      (plan.fresh and plan.brake >= P.URGENT_HARD_DECEL and apply_accel < -0.05)
-    )
-    emergency = bool(
-      lead_state.status and lead_state.closing_speed >= P.EMERGENCY_CLOSING_SPEED and
-      lead_state.ttc <= P.EMERGENCY_TTC and plan.brake >= P.EMERGENCY_PLANNER_BRAKE
-    )
-    critical = bool(lead_state.status and
-                    lead_state.closing_speed >= P.DECEL_GOVERNOR_CRITICAL_CLOSING and
-                    lead_state.ttc <= P.DECEL_GOVERNOR_CRITICAL_TTC)
+    strong_plan = bool(plan.fresh and
+                       ((apply_accel < -0.05 and plan.brake >= P.URGENT_HARD_DECEL) or
+                        (lead_allowed and plan.brake >= P.URGENT_PLANNER_DECEL)))
+    urgent = bool(rapid_closing or emergency or critical or strong_plan)
+    self.v66_urgent_reason = ("emergency" if emergency else "critical" if critical else
+                              "rapid_closing" if rapid_closing else
+                              "strong_plan" if strong_plan else "none")
 
     raw_demand = plan.brake
     lead_lookahead_authorized = bool(
@@ -367,6 +403,11 @@ class LongitudinalController(BaseLongitudinalController):
       and lead_state.closing_speed >= P.LEAD_LOOKAHEAD_MIN_CLOSING
       and lead_state.ttc <= P.LEAD_LOOKAHEAD_MAX_TTC
     )
+    # A rapidly closing lead with affirmative preview must not wait for the
+    # mild-preview filter, even when the emergency TTC boundary is not met.
+    self.v66_fast_preview = bool(valid_lead_geometry and lead_lookahead_authorized and
+                                 lead_state.closing_speed >= P.URGENT_CLOSING_SPEED and
+                                 plan.lead_lookahead_brake > P.DECEL_DEADBAND)
     if lead_lookahead_authorized:
       # Legitimate early lead braking remains controlled by the forward OP
       # plan, not by a momentary downstream PID/planner disagreement.
@@ -400,13 +441,13 @@ class LongitudinalController(BaseLongitudinalController):
     overspeed_context = bool(session.allowed and plan.fresh and speed_valid and
                              plan.source in ("cruise", "lead0", "lead1") and
                              (lead_allowed if plan.has_lead else plan.source == "cruise") and
-                             v > set_speed + P.CRUISE_DECEL_MARGIN and
-                             apply_accel <= R2_OVERSPEED_MIN_PID and
                              (self.v63_recovery_active or self.r2_overspeed_brake_active))
     if self.r2_overspeed_brake_active:
       self.r2_overspeed_brake_active = bool(
-        overspeed_context and float(CS.out.aEgo) > R2_OVERSPEED_RELEASE_AEGO)
+        overspeed_context and v > set_speed + R2_OVERSPEED_EXIT_MARGIN)
     elif (not set_changed and overspeed_context and self.handoff_pending and
+          v > set_speed + P.CRUISE_DECEL_MARGIN and
+          apply_accel <= R2_OVERSPEED_MIN_PID and
           float(CS.out.aEgo) >= R2_OVERSPEED_MIN_AEGO):
       self.r2_overspeed_counter = min(self.r2_overspeed_counter + 1, R2_OVERSPEED_CONFIRM_COUNT)
       self.r2_overspeed_brake_active = self.r2_overspeed_counter >= R2_OVERSPEED_CONFIRM_COUNT
@@ -417,16 +458,44 @@ class LongitudinalController(BaseLongitudinalController):
       demand = max(demand, min(R2_OVERSPEED_REQUEST_MAX, R2_FIRST_BRAKE + 0.025 * overspeed_kph))
     need_brake = bool(demand > P.DECEL_DEADBAND)
 
+    # Keep stop-guard and measured acceleration tracking current. Confirm a
+    # single weak return of demand before it resets a release in progress.
+    self.filtered_aego += P.AEGO_FILTER_ALPHA * (float(CS.out.aEgo) - self.filtered_aego)
+    guard = self._update_stop_guard(CS, frame, plan.brake, True, lead_state)
+    weak_return = bool(self.brake_active and self.release_counter > 0 and need_brake and
+                       demand < P.PLANNER_RELEASE and
+                       not (urgent or emergency or critical or guard.active or
+                            self.r2_overspeed_brake_active or self.v66_fast_preview))
+    if weak_return:
+      self.r2_weak_demand_counter = min(self.r2_weak_demand_counter + 1,
+                                        R2_NORMAL_REENTRY_CONFIRM_COUNT)
+    else:
+      self.r2_weak_demand_counter = 0
+    weak_pending = bool(weak_return and
+                        self.r2_weak_demand_counter < R2_NORMAL_REENTRY_CONFIRM_COUNT)
+
+    preview_candidate = bool(not self.brake_active and need_brake and
+                             not (urgent or emergency or critical or guard.active or
+                                  self.r2_overspeed_brake_active or self.v66_fast_preview) and
+                             lead_lookahead_authorized and plan.brake <= P.DECEL_DEADBAND)
+    if not self.brake_active and not (urgent or emergency or critical or guard.active or
+                                      self.r2_overspeed_brake_active or self.v66_fast_preview):
+      # Two indications in the last three updates reject an isolated radar
+      # spike while tolerating one missing sample. A genuine urgent request
+      # bypasses this filter.
+      self.r2_preview_history = ((self.r2_preview_history << 1) | int(preview_candidate)) & 7
+    else:
+      self.r2_preview_history = 0
+    self.r2_preview_entry_counter = sum((self.r2_preview_history >> bit) & 1 for bit in range(3))
+
     # A completed brake releases into an 0.8 s READY/pump phase. Ignore
     # small normal reentry fluctuations, but never delay a trusted urgent or
     # emergency lead with affirmative OP braking demand.
     if not need_brake:
       self.r2_normal_reentry_counter = 0
     elif not self.brake_active and frame < self.r2_release_until_frame:
-      urgent_reentry = bool(
-        self.r2_overspeed_brake_active or
-        (lead_allowed and (emergency or (urgent and plan.brake >= P.URGENT_PLANNER_DECEL)))
-      )
+      urgent_reentry = bool(self.r2_overspeed_brake_active or urgent or emergency or
+                            critical or guard.active or self.v66_fast_preview)
       if urgent_reentry:
         self.r2_normal_reentry_counter = 0
       elif (frame < self.r2_normal_reentry_until_frame or
@@ -437,21 +506,13 @@ class LongitudinalController(BaseLongitudinalController):
         self.r2_normal_reentry_counter = min(
           self.r2_normal_reentry_counter + 1, R2_NORMAL_REENTRY_CONFIRM_COUNT)
         need_brake = self.r2_normal_reentry_counter >= R2_NORMAL_REENTRY_CONFIRM_COUNT
+    elif preview_candidate:
+      need_brake = self.r2_preview_entry_counter >= R2_NORMAL_REENTRY_CONFIRM_COUNT
+      self.r2_normal_reentry_counter = 0
     else:
       self.r2_normal_reentry_counter = 0
 
-    # Keep the existing independent low-speed stop-guard tracking current even
-    # during moving R2 operation so the transition into the inherited SNG
-    # regime does not begin with stale geometry counters.
-    self.filtered_aego += P.AEGO_FILTER_ALPHA * (float(CS.out.aEgo) - self.filtered_aego)
-    guard = self._update_stop_guard(CS, frame, plan.brake, True, lead_state)
-    distance_val = int(clip(getattr(CS, "op_distance_val", 1), 0, 2))
-    lead_cap = distance_profile(distance_val)[1]
-
-    # R4 target coordination observes the same bounded demand/cap used by the
-    # V6.0 hydraulic policy, but does not change that policy. The normal 0x273
-    # reference may therefore represent the requested trajectory while 0x271
-    # retains its gentler filtered magnitude.
+    # Keep the bounded demand for READY preparation and for diagnostics.
     reference_demand = demand
     curve_prepare_context = bool(
       curve_candidate
@@ -461,10 +522,7 @@ class LongitudinalController(BaseLongitudinalController):
     if curve_prepare_context and not authorized:
       reference_demand = raw_demand
     reference_curve = bool((curve_allowed or curve_candidate) and not lead_allowed)
-    reference_cap = r2_brake_cap(
-      v, curve=reference_curve, urgent=urgent or emergency,
-      guard_active=guard.active, lead_cap=lead_cap,
-    )
+    reference_cap = r2_brake_cap(v, curve=reference_curve, guard_active=guard.active)
     reference_scale = interp(v, [0.0, 140.0 * CV.KPH_TO_MS], [1.0, 1.0 / 1.5])
     if reference_demand > 0.0 or self.brake_active:
       reference_request = max(
@@ -499,9 +557,10 @@ class LongitudinalController(BaseLongitudinalController):
       ))
 
     if need_brake:
-      # Each return of qualified braking demand interrupts the release count.
-      # The required ten release updates must be consecutive.
-      self.release_counter = 0
+      # A single weak return pauses the release counter. A second consecutive
+      # weak request or a strong/urgent request resets it immediately.
+      if not weak_pending:
+        self.release_counter = 0
       if not self.brake_active:
         # A demand arriving after the prior release window is a new cycle. Do
         # not let a previous absolute hold constrain its independently bounded
@@ -521,8 +580,7 @@ class LongitudinalController(BaseLongitudinalController):
         entry = R2_FIRST_BRAKE
         if lead_allowed and (emergency or (urgent and plan.brake >= P.URGENT_PLANNER_DECEL)):
           cap = r2_brake_cap(v, curve=self.curve_brake_active,
-                             urgent=True, guard_active=guard.active,
-                             lead_cap=lead_cap)
+                             guard_active=guard.active)
           scale = interp(v, [0.0, 140.0 * CV.KPH_TO_MS], [1.0, 1.0 / 1.5])
           ceiling = P.PREDICTIVE_INITIAL_BRAKE if emergency else P.STOCK_SMOOTH_ENTRY_MAX
           entry = max(R2_FIRST_BRAKE, min(ceiling, cap, demand * scale))
@@ -536,8 +594,7 @@ class LongitudinalController(BaseLongitudinalController):
         self.curve_brake_active = bool(curve_allowed and not lead_allowed)
         self.urgent_brake = urgent or emergency
         cap = r2_brake_cap(v, curve=self.curve_brake_active,
-                           urgent=urgent or emergency, guard_active=guard.active,
-                           lead_cap=lead_cap)
+                           guard_active=guard.active)
         scale = interp(v, [0.0, 140.0 * CV.KPH_TO_MS], [1.0, 1.0 / 1.5])
         brake_floor = R2_FIRST_BRAKE
         requested = float(clip(max(demand, guard.request if guard.active else 0.0) *
@@ -547,8 +604,8 @@ class LongitudinalController(BaseLongitudinalController):
           requested, brake_floor, max(brake_floor, cap),
           emergency, critical, guard,
         )
-        # The V5.0 filtered target and speed/lead caps still decide HOW MUCH
-        # braking is justified. Only the normal positive slew is reshaped:
+        # The filtered target, demand and speed/guard caps decide HOW MUCH
+        # braking is justified. The normal positive slew is reshaped:
         # OEM median positive delta 0.020/50ms, comfort delta 0.015/50ms.
         # Do not bypass the measured-deceleration governor, stop guard,
         # urgent/emergency ramps or the original downward slew.
@@ -599,11 +656,9 @@ class LongitudinalController(BaseLongitudinalController):
     return BrakeRequest(False, release, False)
 
   def _build_command(self, CS, frame, session, plan, lead_state, brake, propulsion):
-    # The base computes ALL existing V5.0 SNG, emergency/session and
-    # positive-accel gating. R4 changes only the coordinated normal R2-owned
-    # 0x273 reference. Hydraulic authority, magnitude, urgent/emergency
-    # behavior, SNG/HOLD, overrides and the final HEV interlock remain
-    # inherited.
+    # The base computes V5.0 SNG, session and positive-accel gating. V6.6
+    # coordinates the moving 0x273 reference with the final encoded target;
+    # the final HEV interlock and pedal overrides remain in effect.
     command = super()._build_command(CS, frame, session, plan, lead_state, brake, propulsion)
     planner_reference = self._v62_observe_plan(frame, plan)
     v62_plan_fresh = bool(
@@ -653,8 +708,7 @@ class LongitudinalController(BaseLongitudinalController):
                       (brake.release_pump and frame < self.r2_release_until_frame)))
     if moving_r2:
       v_kph = max(0.0, float(CS.out.vEgo) * 3.6)
-      urgent_reference = bool(self.urgent_brake or lead_state.urgent)
-      legacy_gap = (r2_acc_gap_kph(v_kph, self.apply_brake, urgent=urgent_reference)
+      legacy_gap = (r2_acc_gap_kph(v_kph, self.apply_brake, urgent=True)
                     if brake.hydraulic else 0.0)
       self.v62_legacy_gap_kph = float(legacy_gap)
 
@@ -681,49 +735,29 @@ class LongitudinalController(BaseLongitudinalController):
 
       elif brake.hydraulic:
         self.v62_phase = "BRAKING"
-        if urgent_reference and not self.v62_active_cycle:
-          target_gap = float(legacy_gap)
-          change = clip(target_gap - self.r2_gap_kph,
-                        -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
-          self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
-          self.v62_reference_reason = "urgent_v60_reference"
-          previous_reference = None
-        else:
-          # The recorded stock gap/0x271 relationship is used with the bounded
-          # requested strength, not the gentler filtered 0x271 magnitude. The
-          # prior V6.0 target remains a hard floor; the diagnostic planner point
-          # can no longer soften or neutralize a BRAKING target.
-          reference_strength = max(self.apply_brake, self.v62_reference_strength)
-          stock_gap = r2_stock_acc_gap_kph(v_kph, reference_strength)
-          self.v62_stock_gap_kph = float(stock_gap)
-          target_gap = max(float(legacy_gap), float(stock_gap))
-          first_normal_frame = not self.v62_active_cycle
-          if first_normal_frame:
-            # Stock samples had the below-vEgo gap established at 0x271 entry;
-            # do not spend ~1 s slewing up from a neutral V6.0 target.
-            self.r2_gap_kph = clip(target_gap, 0.0, v_kph)
-            self.v62_active_cycle = True
-          else:
-            change = clip(target_gap - self.r2_gap_kph,
-                          -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
-            self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
-          self.v62_reference_reason = "stock_demand_gap_v60_floor"
-          previous_reference = (
-            self.v62_cycle_reference_mps
-            if self.v62_cycle_reference_mps is not None
-            else self.v62_prepare_reference_mps
-          )
-
+        # Use the same V6.0-derived gap on every moving brake cycle. A change
+        # in urgency no longer selects a different target generator. Gap rise
+        # and recovery retain their original per-update limits.
+        target_gap = float(legacy_gap)
+        change = clip(target_gap - self.r2_gap_kph,
+                      -R2_GAP_STEP_DOWN_KPH, R2_GAP_STEP_UP_KPH)
+        self.r2_gap_kph = clip(self.r2_gap_kph + change, 0.0, v_kph)
         candidate = max(0.0, float(CS.out.vEgo) - self.r2_gap_kph / 3.6)
-        if self.v62_active_cycle:
-          bounded = self._v62_bound_reference(
-            CS.out.vEgo, candidate, previous_reference,
-          )
-          self.v62_reference_clamped = abs(bounded - candidate) > 1e-6
-          command.speed = bounded
-          self.v62_cycle_reference_mps = float(command.speed)
-        else:
-          command.speed = candidate
+        # The previous reference is decoded from the final encoded 0x273 CAN
+        # frame. At re-entry, do not jump upward. During continued braking,
+        # reuse the existing 0.35 km/h recovery step as the maximum target rise.
+        # The existing maximum vehicle/target gap remains authoritative.
+        previous_reference = (self.v66_last_sent_reference_mps
+                              if self.v66_last_sent_reference_mps is not None
+                              else self.v62_cycle_reference_mps)
+        if previous_reference is not None and self.v66_last_sent_was_braking:
+          previous_reference += V63_RECOVERY_STEP_KPH / 3.6
+        bounded = self._v62_bound_reference(CS.out.vEgo, candidate, previous_reference)
+        self.v62_reference_clamped = abs(bounded - candidate) > 1e-6
+        command.speed = bounded
+        self.v62_active_cycle = True
+        self.v62_cycle_reference_mps = float(command.speed)
+        self.v62_reference_reason = "v66_last_sent_reference"
         command.is_accel = False
         command.is_decel = True
         self.v62_release_reference_mps = float(command.speed)

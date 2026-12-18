@@ -15,6 +15,7 @@ from selfdrive.car.dnga.longitudinal import (
   LongitudinalController,
   R2_MOVING_MIN_SPEED,
   R2_TARGET_GAP_MAX_KPH,
+  V63_RECOVERY_EPS_KPH,
   V62_TARGET_HORIZON_S,
 )
 from selfdrive.car.dnga.values import BrakeState, DBC, CarControllerParams
@@ -64,6 +65,37 @@ class CarController:
     self.longitudinal = LongitudinalController()
     self.v62_last_log_signature = None
     self.v62_log_error_reported = False
+
+  def _remember_sent_reference(self, command, CS, accel_data):
+    """Store the target encoded in the final 0x273, in meters/second."""
+    moving = bool(command.enabled and CS.out.canValid and
+                  not CS.out.standstill and isfinite(CS.out.vEgo) and
+                  CS.out.vEgo >= R2_MOVING_MIN_SPEED and
+                  not getattr(CS.out, "gasPressed", False) and
+                  not getattr(CS.out, "brakePressed", False) and
+                  not self.longitudinal.sng_armed and
+                  not self.longitudinal.stop_hold and
+                  self.longitudinal.sng_release_count == 0)
+    if not moving or len(accel_data) != 8:
+      self.longitudinal.v66_last_sent_reference_mps = None
+      self.longitudinal.v66_last_sent_was_braking = False
+      return
+    # ACC_CMD is unsigned big-endian hundredths of a km/h at bytes 2-3.
+    sent_speed = int.from_bytes(bytes(accel_data)[2:4], "big") / 360.0
+    self.longitudinal.v66_last_sent_reference_mps = sent_speed
+    self.longitudinal.v66_last_sent_was_braking = command.brake_state == BrakeState.BRAKING
+    self.longitudinal.v62_command_reference_mps = sent_speed
+    gap_kph = max(0.0, (float(CS.out.vEgo) - sent_speed) * 3.6)
+    self.longitudinal.v62_applied_gap_kph = gap_kph
+    if self.longitudinal.v63_recovery_active:
+      self.longitudinal.v63_recovery_reference_mps = sent_speed
+      self.longitudinal.v62_release_reference_mps = sent_speed
+      self.longitudinal.v63_recovery_complete = gap_kph <= V63_RECOVERY_EPS_KPH
+      self.longitudinal.r2_gap_kph = gap_kph
+    elif command.brake_state == BrakeState.BRAKING and self.longitudinal.r2_moving:
+      self.longitudinal.v62_cycle_reference_mps = sent_speed
+      self.longitudinal.v62_release_reference_mps = sent_speed
+      self.longitudinal.r2_gap_kph = gap_kph
 
   def _apply_brake_propulsion_interlock(self, command, CS, frame):
     """Final physical-brake acceleration veto for the selected controller.
@@ -225,6 +257,7 @@ class CarController:
         CS.stock_fcw_off,
       )
       can_sends.extend((accel_can, brake_can, hud_can))
+      self._remember_sent_reference(command, CS, accel_can[2])
 
       log_signature = (
         getattr(self.longitudinal, 'v62_phase', None),
@@ -255,7 +288,7 @@ class CarController:
             feedback_state, float(CS.out.vEgo), rpm)
           comparison.update({
             'diagnostic_schema': 5,
-            'candidate': 'v6.5',
+            'candidate': 'v6.6',
             'before_interlock': before_interlock,
             'actuator_accel_request_mps2': float(actuators.accel),
             'a_ego_mps2': float(CS.out.aEgo),
@@ -301,6 +334,14 @@ class CarController:
             'r2_overspeed_counter': int(getattr(self.longitudinal, 'r2_overspeed_counter', 0)),
             'r2_overspeed_brake_active': bool(getattr(
               self.longitudinal, 'r2_overspeed_brake_active', False)),
+            'v66_urgent_reason': getattr(self.longitudinal, 'v66_urgent_reason', None),
+            'v66_fast_preview': bool(getattr(self.longitudinal, 'v66_fast_preview', False)),
+            'v66_last_sent_reference_mps': getattr(
+              self.longitudinal, 'v66_last_sent_reference_mps', None),
+            'v66_preview_entry_counter': int(getattr(
+              self.longitudinal, 'r2_preview_entry_counter', 0)),
+            'v66_weak_demand_counter': int(getattr(
+              self.longitudinal, 'r2_weak_demand_counter', 0)),
             'hybrid_feedback': feedback_snapshot,
             'rpm_age_frames': rpm_age,
             'rpm_fresh': rpm_fresh,

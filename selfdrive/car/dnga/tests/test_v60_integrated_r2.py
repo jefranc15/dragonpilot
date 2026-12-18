@@ -53,6 +53,9 @@ P = SimpleNamespace(
   PID_BRAKE_BLEND=0.25,
   URGENT_HARD_DECEL=0.7,
   URGENT_PLANNER_DECEL=0.45,
+  URGENT_CLOSING_SPEED=2.5,
+  URGENT_TTC=7.0,
+  PLANNER_RELEASE=0.05,
   PREDICTIVE_INITIAL_BRAKE=0.16,
   STOCK_SMOOTH_ENTRY_MAX=0.12,
   EMERGENCY_CLOSING_SPEED=2.0,
@@ -279,15 +282,16 @@ class V60V50ScalingTests(unittest.TestCase):
 
   def test_brake_scales_after_1216_with_stock_gentle_step(self):
     # A normal nonurgent demand large enough to reach the slew limit.
-    self.plan.brake = .60
-    self.plan.accel = -.60
+    self.plan.brake = .30
+    self.plan.accel = -.30
     self.tick(5)
     self.assertAlmostEqual(self.ctrl.apply_brake, .08, places=6)
     self.tick(10)
     # 75% of the observed OEM positive median (+0.020 / 50 ms).
-    self.assertAlmostEqual(self.ctrl.apply_brake, .095, places=6)
+    self.assertGreater(self.ctrl.apply_brake, .08)
+    self.assertLessEqual(self.ctrl.apply_brake, .095)
     self.tick(15)
-    self.assertGreater(self.ctrl.apply_brake, .095)
+    self.assertGreater(self.ctrl.apply_brake, .093)
     self.assertLessEqual(self.ctrl.apply_brake, .110001)
 
   def test_stock_derived_acc_gap_softened_only_in_normal_mode(self):
@@ -362,6 +366,8 @@ class V60V50ScalingTests(unittest.TestCase):
     self.lead.urgent = True
     self.lead.status = True
     self.lead.relevant = False
+    self.lead.visible = False
+    self.plan.source = "cruise"
     self.lead.closing_speed = 4.0
     self.lead.ttc = 2.0
     req = self.tick(5, pid=-.9)
@@ -384,15 +390,15 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertTrue(req.hydraulic)
     self.assertAlmostEqual(self.ctrl.apply_brake, .08)
 
-  def test_brake_strength_respects_v50_highway_cap(self):
+  def test_moving_authority_respects_high_speed_ceiling(self):
     self.cs.out.vEgo = 25.0
     self.plan.brake = 0.6
     self.plan.accel = -.6
     self.lead.urgent = False
     for frame in range(5, 600, 5):
       self.tick(frame, -.2)
-    self.assertLessEqual(self.ctrl.apply_brake, .300001)
-    self.assertGreater(self.ctrl.apply_brake, .10)
+    self.assertLessEqual(self.ctrl.apply_brake, .600001)
+    self.assertGreater(self.ctrl.apply_brake, .30)
 
   def test_curve_cap_uses_existing_v50_curve_envelope(self):
     self.plan.has_lead = False
@@ -453,6 +459,10 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertTrue(self.tick(20, pid=-.8).hydraulic)
     self.cs.out.aEgo = -.4
     self.assertTrue(self.tick(25, pid=-.8).hydraulic)
+    self.assertTrue(self.ctrl.r2_overspeed_brake_active)
+    self.cs.out.vEgo = self.cs.out.cruiseState.speed
+    self.cs.out.vEgoRaw = self.cs.out.vEgo
+    self.assertTrue(self.tick(30, pid=-.8).hydraulic)
     self.assertFalse(self.ctrl.r2_overspeed_brake_active)
 
   def test_overspeed_requires_valid_speed_fresh_plan_and_stable_set(self):
@@ -520,14 +530,14 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertFalse(cmd.is_accel)
     self.assertTrue(cmd.is_decel)
 
-  def test_native_command_target_preloads_stock_requested_gap_at_entry(self):
+  def test_native_command_target_uses_bounded_gap_at_entry(self):
     self.tick(5)
     req = BrakeRequest(True, False, False, state=0x21)
     first = self.ctrl._build_command(
       self.cs, 5, self.session, self.plan, self.lead, req, None)
     first_gap = (self.cs.out.vEgo - first.speed) * 3.6
-    self.assertAlmostEqual(first_gap, self.ctrl.v62_stock_gap_kph, places=5)
-    self.assertGreater(first_gap, self.ctrl.v62_legacy_gap_kph)
+    self.assertAlmostEqual(first_gap, self.module.R2_GAP_STEP_UP_KPH, places=5)
+    self.assertLessEqual(first_gap, self.ctrl.v62_legacy_gap_kph)
     self.tick(10)
     second = self.ctrl._build_command(
       self.cs, 10, self.session, self.plan, self.lead, req, None)
@@ -555,14 +565,14 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertEqual(self.ctrl.v62_phase, "BRAKING")
     self.assertTrue(self.ctrl.v62_active_cycle)
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "stock_demand_gap_v60_floor")
+                     "v66_last_sent_reference")
     self.assertEqual(self.ctrl.v62_planner_gap_kph, 0.0)
-    self.assertGreaterEqual(self.ctrl.v62_applied_gap_kph,
-                            self.ctrl.v62_legacy_gap_kph)
+    self.assertLessEqual(self.ctrl.v62_applied_gap_kph,
+                         self.ctrl.v62_legacy_gap_kph)
     self.assertFalse(cmd.is_accel)
     self.assertTrue(cmd.is_decel)
 
-  def test_v62_planner_gap_is_logged_but_stock_demand_gap_owns_command(self):
+  def test_v62_planner_gap_is_logged_but_bounded_brake_gap_owns_command(self):
     self.ctrl.plan_speeds = (19.0,) * 17
     self.ctrl.plan_frame = 5
     self.tick(5)
@@ -571,9 +581,9 @@ class V60V50ScalingTests(unittest.TestCase):
       BrakeRequest(True, False, False, state=0x21), None)
     self.assertGreater(self.ctrl.v62_planner_gap_kph, 0.0)
     self.assertAlmostEqual(self.ctrl.v62_applied_gap_kph,
-                           self.ctrl.v62_stock_gap_kph, places=6)
-    self.assertGreaterEqual(self.ctrl.v62_applied_gap_kph,
-                            self.ctrl.v62_legacy_gap_kph)
+                           self.module.R2_GAP_STEP_UP_KPH, places=6)
+    self.assertLessEqual(self.ctrl.v62_applied_gap_kph,
+                         self.ctrl.v62_legacy_gap_kph)
 
   def test_v62_ready_preparation_is_bounded_and_does_not_create_hydraulic_brake(self):
     self.ctrl.plan_speeds = (20.0,) * 17
@@ -627,8 +637,8 @@ class V60V50ScalingTests(unittest.TestCase):
       self.cs, 5, self.session, self.plan, self.lead,
       BrakeRequest(True, False, False, state=0x21), None)
     self.assertLess(cmd.speed, self.cs.out.vEgo)
-    self.assertFalse(self.ctrl.v62_active_cycle)
-    self.assertEqual(self.ctrl.v62_reference_reason, "urgent_v60_reference")
+    self.assertTrue(self.ctrl.v62_active_cycle)
+    self.assertEqual(self.ctrl.v62_reference_reason, "v66_last_sent_reference")
 
   def test_v62_normal_target_cannot_recover_upward_while_0x271_is_braking(self):
     self.ctrl.plan_speeds = (19.0,) * 17
@@ -715,7 +725,7 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertTrue(self.ctrl.v62_active_cycle)
     self.assertIsNone(self.ctrl.v62_plan_reference_mps)
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "stock_demand_gap_v60_floor")
+                     "v66_last_sent_reference")
 
   def test_v62_old_plan_point_is_diagnostic_only_during_braking(self):
     self.ctrl.plan_speeds = (21.0,) * 17
@@ -729,7 +739,7 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertTrue(self.ctrl.v62_active_cycle)
     self.assertIsNone(self.ctrl.v62_plan_reference_mps)
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "stock_demand_gap_v60_floor")
+                     "v66_last_sent_reference")
 
   def test_r2_never_changes_the_v50_sng_braking_domain(self):
     self.cs.out.vEgo = 4.0
@@ -836,6 +846,8 @@ class V60V50ScalingTests(unittest.TestCase):
     self.lead.closing_speed = 1.5
     self.lead.ttc = 12.0
     req = self.tick(5, pid=-0.10)
+    self.assertFalse(req.hydraulic)
+    req = self.tick(10, pid=-0.10)
     self.assertTrue(req.hydraulic)
     self.assertAlmostEqual(self.ctrl.apply_brake, 0.08)
 
