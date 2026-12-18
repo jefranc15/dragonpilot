@@ -296,7 +296,8 @@ class CarController:
             'diagnostic_schema': 6,
             'candidate': 'v11.0',
             'before_interlock': before_interlock,
-            'transmitted': True,
+            'can_candidates_generated': bool(can_sends),
+            'can_candidate_count': len(can_sends),
             'motion_reason': motion.reason,
             'motion_mps2': motion.accel,
             'plan_stamp': motion.stamp,
@@ -392,7 +393,13 @@ class CarController:
               pass
     self.last_candidate = tuple(can_sends)
     new_actuators = actuators.copy()
-    new_actuators.steer = 0.
-    new_actuators.accel = 0.
+    new_actuators.steer = (
+      self.last_steer / steer_max_interp
+      if enabled and active else 0.
+    )
+    new_actuators.accel = (
+      float(actuators.accel)
+      if command is not None and command.enabled else 0.
+    )
     return new_actuators, can_sends
 
