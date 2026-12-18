@@ -258,4 +258,4 @@ class CarInterface(CarInterfaceBase):
       self.dragonconf,
       motion=motion,
     )
-    return candidate, []
+    return candidate
