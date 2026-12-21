@@ -283,7 +283,8 @@ class V11Runtime(unittest.TestCase):
       for frame, active in ((10, True), (15, False)):
         feedback, tx = cc.update(True, active, self.cs, frame, A(accel=-.2, steer=.2),
                                  False, False, False, False, True, False, False, None, motion=self.resolve())
-        self.assertEqual(len(tx), 4 if active else 0)
+        expected = 4 if active else 3
+        self.assertEqual(len(tx), expected)
         self.assertEqual(tuple(tx), cc.last_candidate)
         if active:
           self.assertAlmostEqual(feedback.accel, -.2)
@@ -291,7 +292,43 @@ class V11Runtime(unittest.TestCase):
         else:
           self.assertEqual(feedback.accel, 0.)
           self.assertEqual(feedback.steer, 0.)
-        self.assertEqual(len(cc.last_candidate), 4 if active else 0)
+        self.assertEqual(len(cc.last_candidate), expected)
+
+  def test_controller_neutral_fallback_policy(self):
+    self.out.vEgo = 12.
+    self.out.cruiseState.enabled = True
+    self.out.canValid = True
+    self.out.brakePressed = False
+    self.out.gasPressed = False
+
+    cmd = CarController._neutral_longitudinal_fallback(True, True, self.cs, False)
+    self.assertTrue(cmd.enabled)
+    self.assertEqual(cmd.brake_state, BrakeState.READY)
+    self.assertEqual(cmd.speed, 12.)
+    self.assertFalse(cmd.lead)
+    self.assertFalse(cmd.is_accel)
+    self.assertFalse(cmd.is_decel)
+
+    self.out.gasPressed = True
+    cmd = CarController._neutral_longitudinal_fallback(True, False, self.cs, False)
+    self.assertTrue(cmd.enabled)
+    self.assertFalse(cmd.is_accel)
+    self.assertFalse(cmd.is_decel)
+    self.out.gasPressed = False
+
+    for name in ('cancel', 'brake', 'invalid', 'inactive', 'disabled'):
+      self.out.brakePressed = name == 'brake'
+      self.out.canValid = name != 'invalid'
+      cmd = CarController._neutral_longitudinal_fallback(
+        name != 'disabled', name != 'inactive', self.cs, name == 'cancel',
+      )
+      self.assertFalse(cmd.enabled, name)
+      self.assertEqual(cmd.brake_state, BrakeState.DISABLED, name)
+      self.assertFalse(cmd.is_accel, name)
+      self.assertFalse(cmd.is_decel, name)
+
+    self.out.brakePressed = False
+    self.out.canValid = True
 
   def interface(self):
     class Base:
