@@ -19,6 +19,7 @@ from selfdrive.car.dnga.longitudinal import (
   V62_TARGET_HORIZON_S,
 )
 from selfdrive.car.dnga.values import BrakeState, DBC, CarControllerParams
+from selfdrive.car.dnga.longitudinal_v50_legacy import LongitudinalCommand
 from selfdrive.car.dnga.stock_release_observer import compare as compare_stock_release
 from selfdrive.swaglog import cloudlog
 
@@ -222,6 +223,12 @@ class CarController:
       self.last_steer = apply_steer if steer_req else 0
     command = self.longitudinal.update(enabled, CS, frame, actuators.accel, pcm_cancel_cmd, lead,
                                        active=active, motion=motion)
+    # Disengaged: keep 0x273/0x271/0x274 alive with the neutral DISABLED framing,
+    # since the panda blocks the camera's own copies.
+    if (command is None and frame % CarControllerParams.ACC_STEP == 0
+        and not self.longitudinal.prev_enabled):
+      command = LongitudinalCommand(False, False, 0.0, False, False,
+                                    BrakeState.DISABLED, 0.0, 200)
     if command is not None:
       # Diagnostic snapshot only; never feed these values back into control.
       before_interlock = None
@@ -278,7 +285,7 @@ class CarController:
       # overwhelming logMessage storage.
       log_due = frame % 20 == 0 or log_signature != self.v62_last_log_signature
       self.v62_last_log_signature = log_signature
-      if log_due:
+      if log_due and motion is not None:
         # Diagnostic failures must not affect the existing command path.
         try:
           feedback_snapshot = hybrid_feedback_snapshot(CS, frame)
