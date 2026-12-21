@@ -225,10 +225,13 @@ class CarController:
                                        active=active, motion=motion)
     # Disengaged: keep 0x273/0x271/0x274 alive with the neutral DISABLED framing,
     # since the panda blocks the camera's own copies.
-    if (command is None and frame % CarControllerParams.ACC_STEP == 0
-        and not self.longitudinal.prev_enabled):
-      command = LongitudinalCommand(False, False, 0.0, False, False,
-                                    BrakeState.DISABLED, 0.0, 200)
+    if command is None and frame % CarControllerParams.ACC_STEP == 0:
+      if enabled and CS.out.cruiseState.enabled:
+        command = LongitudinalCommand(True, False, float(CS.out.vEgo), True, False,
+                                      BrakeState.READY, 0.0, 200)
+      else:
+        command = LongitudinalCommand(False, False, 0.0, False, False,
+                                      BrakeState.DISABLED, 0.0, 200)
     if command is not None:
       # Diagnostic snapshot only; never feed these values back into control.
       before_interlock = None
