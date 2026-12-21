@@ -227,7 +227,9 @@ class CarController:
     # since the panda blocks the camera's own copies.
     # No command from longitudinal: send the neutral frames the pre-v11 chain sent,
     # since the panda blocks the camera's own copies.
+    neutral_fallback = False
     if command is None and frame % CarControllerParams.ACC_STEP == 0:
+      neutral_fallback = True
       if enabled and CS.out.cruiseState.enabled:
         command = LongitudinalCommand(True, bool(lead), float(CS.out.vEgo), True, False,
                                       BrakeState.READY, 0.0, 200)
@@ -411,7 +413,7 @@ class CarController:
     )
     new_actuators.accel = (
       float(actuators.accel)
-      if command is not None and command.enabled else 0.
+      if command is not None and command.enabled and not neutral_fallback else 0.
     )
     return new_actuators, can_sends
 
