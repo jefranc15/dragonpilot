@@ -56,6 +56,27 @@ class CarController:
     self.v62_last_log_signature = None
     self.v62_log_error_reported = False
 
+  @staticmethod
+  def _neutral_longitudinal_fallback(enabled, active, CS, pcm_cancel_cmd):
+    """Keep blocked camera replacement IDs alive without granting propulsion."""
+    session_continuity = bool(
+      enabled
+      and (active or CS.out.gasPressed)
+      and CS.out.cruiseState.enabled
+      and CS.out.canValid
+      and not pcm_cancel_cmd
+      and not CS.out.brakePressed
+    )
+    if session_continuity:
+      return LongitudinalCommand(
+        True, False, float(CS.out.vEgo), False, False,
+        BrakeState.READY, 0.0, 200,
+      )
+    return LongitudinalCommand(
+      False, False, 0.0, False, False,
+      BrakeState.DISABLED, 0.0, 200,
+    )
+
   def _remember_sent_reference(self, command, CS, accel_data):
     """Remember the packed candidate target. This is not an ECU acknowledgement."""
     moving = bool(command.enabled and CS.out.canValid and
@@ -223,19 +244,15 @@ class CarController:
       self.last_steer = apply_steer if steer_req else 0
     command = self.longitudinal.update(enabled, CS, frame, actuators.accel, pcm_cancel_cmd, lead,
                                        active=active, motion=motion)
-    # Disengaged: keep 0x273/0x271/0x274 alive with the neutral DISABLED framing,
-    # since the panda blocks the camera's own copies.
-    # No command from longitudinal: send the neutral frames the pre-v11 chain sent,
-    # since the panda blocks the camera's own copies.
+    # The panda blocks the factory copies of 0x273/0x271/0x274, so every
+    # scheduled ACC slot must carry a replacement even if V11 rejects motion.
+    # Keep session continuity separate from propulsion authorization.
     neutral_fallback = False
     if command is None and frame % CarControllerParams.ACC_STEP == 0:
       neutral_fallback = True
-      if enabled and CS.out.cruiseState.enabled:
-        command = LongitudinalCommand(True, bool(lead), float(CS.out.vEgo), True, False,
-                                      BrakeState.READY, 0.0, 200)
-      else:
-        command = LongitudinalCommand(False, False, 0.0, False, False,
-                                      BrakeState.DISABLED, 0.0, 200)
+      command = self._neutral_longitudinal_fallback(
+        enabled, active, CS, pcm_cancel_cmd,
+      )
     if command is not None:
       # Diagnostic snapshot only; never feed these values back into control.
       before_interlock = None
@@ -277,7 +294,15 @@ class CarController:
         CS.stock_fcw_off,
       )
       can_sends.extend((accel_can, brake_can, hud_can))
-      self._remember_sent_reference(command, CS, accel_can[2])
+      if neutral_fallback:
+        # A rejected slot cannot become the reference for a future accepted
+        # brake/propulsion cycle. Preserve the independent bounded recovery
+        # observation but break sent-target continuity.
+        self.longitudinal.boundary_target = None
+        self.longitudinal.v66_last_sent_reference_mps = None
+        self.longitudinal.v66_last_sent_was_braking = False
+      else:
+        self._remember_sent_reference(command, CS, accel_can[2])
 
       log_signature = (
         getattr(self.longitudinal, 'v62_phase', None),
@@ -312,6 +337,7 @@ class CarController:
             'before_interlock': before_interlock,
             'can_candidates_generated': bool(can_sends),
             'can_candidate_count': len(can_sends),
+            'neutral_fallback': neutral_fallback,
             'motion_reason': motion.reason,
             'motion_mps2': motion.accel,
             'plan_stamp': motion.stamp,
