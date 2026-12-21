@@ -225,9 +225,11 @@ class CarController:
                                        active=active, motion=motion)
     # Disengaged: keep 0x273/0x271/0x274 alive with the neutral DISABLED framing,
     # since the panda blocks the camera's own copies.
+    # No command from longitudinal: send the neutral frames the pre-v11 chain sent,
+    # since the panda blocks the camera's own copies.
     if command is None and frame % CarControllerParams.ACC_STEP == 0:
       if enabled and CS.out.cruiseState.enabled:
-        command = LongitudinalCommand(True, False, float(CS.out.vEgo), True, False,
+        command = LongitudinalCommand(True, bool(lead), float(CS.out.vEgo), True, False,
                                       BrakeState.READY, 0.0, 200)
       else:
         command = LongitudinalCommand(False, False, 0.0, False, False,
