@@ -57,6 +57,12 @@ R2_SURGE_REQUEST_MAX = 0.20               # Same bounded ceiling as the overspee
 # would otherwise repeat the same 0.5 s brake/READY chatter cycle.
 R2_SURGE_DEMAND_LOOKBACK_FRAMES = 50      # 0.50 s at the 100 Hz controller frame.
 R2_SURGE_EXCESS_MIN = 0.20                # Required excess above recent demand.
+# The brake-side anti-surge is redundant with the kinematic guard, which
+# already withholds propulsion on the same unexplained-surge signal. Braking
+# to fight rev build-up proved to be the wrong layer and caused the V11 brake
+# chatter. Disabled pending validation that the kinematic guard alone is
+# sufficient; the mechanism and its tests are retained behind this flag.
+R2_SURGE_ENABLED = False
 # Fitted to checksum-valid OEM bus-2 0x271/0x273 and CarState observations.
 # 1,047 BRAKING frames (8 Nov + 4 older rlogs), 8-80 km/h, 0.08-0.87
 # encoded strength. Mean absolute OEM ACC gap fit error: ~0.221 km/h.
@@ -379,7 +385,7 @@ class LongitudinalController(BaseLongitudinalController):
       self.r2_surge_demand.popleft()
     recent_demand = max((value for _, value in self.r2_surge_demand), default=0.0)
     surge_active = bool(self.v63_recovery_active and not CS.out.gasPressed and
-                        v <= set_speed)
+                        v <= set_speed and R2_SURGE_ENABLED)
     surge_evidence = bool(
       surge_active
       and not self.r2_surge_response_used

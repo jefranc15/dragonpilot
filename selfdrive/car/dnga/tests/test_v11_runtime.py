@@ -46,6 +46,11 @@ class V11Runtime(unittest.TestCase):
     self.now = 1000000000
     self.stamp()
 
+  def tearDown(self):
+    # Restore the shipped default so an enabled mechanism test cannot leak
+    # into a later test that expects the anti-surge to be disabled.
+    v11_longitudinal.R2_SURGE_ENABLED = False
+
   def stamp(self):
     self.sm.logMonoTime = dict.fromkeys(self.sm.valid, self.now)
     self.plan.modelMonoTime = self.radar.mdMonoTime = self.now - 10000000
@@ -174,6 +179,7 @@ class V11Runtime(unittest.TestCase):
     self.assertFalse(self.ctrl.r2_overspeed_brake_active)
 
   def test_below_set_surge_enters_bounded_brake_after_confirmation(self):
+    v11_longitudinal.R2_SURGE_ENABLED = True
     self.out.vEgo = self.out.vEgoRaw = 12.
     self.out.cruiseState.speed = 14.
     self.out.aEgo = .4
@@ -200,6 +206,7 @@ class V11Runtime(unittest.TestCase):
     self.assertAlmostEqual(self.ctrl.apply_brake, .08)
 
   def test_surge_demand_is_bounded_for_large_aego(self):
+    v11_longitudinal.R2_SURGE_ENABLED = True
     self.out.vEgo = self.out.vEgoRaw = 12.
     self.out.cruiseState.speed = 14.
     self.out.aEgo = 5.
@@ -213,6 +220,7 @@ class V11Runtime(unittest.TestCase):
                          v11_longitudinal.R2_SURGE_REQUEST_MAX)
 
   def test_surge_requires_threshold_gas_free_new_plans_and_recovery(self):
+    v11_longitudinal.R2_SURGE_ENABLED = True
     self.out.vEgo = self.out.vEgoRaw = 12.
     self.out.cruiseState.speed = 14.
     self.plan.accels = [.2]*17
@@ -244,6 +252,7 @@ class V11Runtime(unittest.TestCase):
     self.assertNotIn("positive_agreement", code)
 
   def test_surge_stays_below_set_and_resets_outside_recovery_domain(self):
+    v11_longitudinal.R2_SURGE_ENABLED = True
     self.out.vEgo = self.out.vEgoRaw = 13.
     self.out.cruiseState.speed = 12.5
     self.out.aEgo = .4
@@ -268,7 +277,27 @@ class V11Runtime(unittest.TestCase):
     self.assertEqual(self.ctrl.r2_surge_counter, 0)
     self.assertFalse(self.ctrl.r2_surge_brake_active)
 
+  def test_surge_disabled_by_default(self):
+    # V11.1: the brake-side anti-surge is disabled pending validation that the
+    # kinematic guard's propulsion gating alone is sufficient. With the shipped
+    # default flag off, no surge evidence may accumulate and no brake may fire
+    # from the surge path, even under otherwise triggering below-SET conditions.
+    self.assertFalse(v11_longitudinal.R2_SURGE_ENABLED)
+    self.out.vEgo = self.out.vEgoRaw = 12.
+    self.out.cruiseState.speed = 14.
+    self.out.aEgo = .4
+    self.plan.accels = [.2]*17
+    self.ctrl.prev_enabled = self.ctrl.v63_recovery_active = self.ctrl.handoff_pending = True
+    for _ in range(20):
+      cmd = self.tick(0.)
+      self.assertEqual(cmd.brake_state, BrakeState.READY)
+      self.assertFalse(cmd.is_decel)
+    self.assertEqual(self.ctrl.r2_surge_counter, 0)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+    self.assertFalse(self.ctrl.r2_surge_response_used)
+
   def test_planned_recovery_demand_suppresses_surge(self):
+    v11_longitudinal.R2_SURGE_ENABLED = True
     # V11.1 contract: when the planner itself is asking for positive
     # acceleration (a post-brake recovery toward SET), the vehicle's
     # acceleration is authorized demand, not unexplained surge. The
@@ -289,6 +318,7 @@ class V11Runtime(unittest.TestCase):
     self.assertFalse(self.ctrl.r2_surge_response_used)
 
   def test_surge_latch_prevents_chatter_across_own_release(self):
+    v11_longitudinal.R2_SURGE_ENABLED = True
     # V11.1 contract: the bounded anti-surge responds at most once per
     # genuine recovery episode. Its own brake release must keep the latch
     # set, so the short 0x21 brake cannot chatter while the vehicle
@@ -321,6 +351,7 @@ class V11Runtime(unittest.TestCase):
     self.assertFalse(self.ctrl.r2_surge_brake_active)
 
   def test_genuine_brake_cycle_rearms_surge_latch(self):
+    v11_longitudinal.R2_SURGE_ENABLED = True
     # V11.1 contract: after the anti-surge's own bounded brake releases, a
     # later genuine (planner-driven) brake cycle must re-arm the latch, so a
     # genuinely new recovery episode can still receive one bounded response.
