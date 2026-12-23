@@ -40,6 +40,14 @@ R2_OVERSPEED_MIN_AEGO = 0.10              # Only enter while still accelerating.
 R2_OVERSPEED_MAX_WHEEL_ERROR = 0.50       # Reject a filtered/raw speed disagreement.
 R2_OVERSPEED_REQUEST_MAX = 0.20          # Bounded corrective request; speed/guard ceilings still apply.
 R2_OVERSPEED_EXIT_MARGIN = 0.0           # Complete one correction at SET, then allow re-arming.
+# V11.0 post-brake HEV rev-buildup mitigation. The ordinary overspeed entry
+# above requires SET overshoot and a negative PID request, so it cannot see a
+# surge that begins while the vehicle is still below SET. These bound an
+# independent active anti-surge: rising aEgo during the post-release recovery
+# window with no driver gas is treated as surge evidence and braked sooner.
+R2_SURGE_AEGO_MIN = 0.25                 # Small positive aEgo that marks a post-brake surge.
+R2_SURGE_CONFIRM_COUNT = 2                # Two independent 20 Hz samples before the bounded brake.
+R2_SURGE_REQUEST_MAX = 0.20               # Same bounded ceiling as the overspeed correction.
 # Fitted to checksum-valid OEM bus-2 0x271/0x273 and CarState observations.
 # 1,047 BRAKING frames (8 Nov + 4 older rlogs), 8-80 km/h, 0.08-0.87
 # encoded strength. Mean absolute OEM ACC gap fit error: ~0.221 km/h.
@@ -183,6 +191,8 @@ class LongitudinalController(BaseLongitudinalController):
     self.r2_overspeed_counter = 0
     self.r2_overspeed_brake_active = False
     self.r2_overspeed_set_mps = None
+    self.r2_surge_counter = 0
+    self.r2_surge_brake_active = False
     self.r2_preview_entry_counter = 0
     self.r2_preview_history = 0
     self.r2_weak_demand_counter = 0
@@ -216,7 +226,7 @@ class LongitudinalController(BaseLongitudinalController):
     return max(minimum, candidate)
 
   def _v63_recover_reference(self, v_ego):
-    """Raise the neutral post-brake target at a bounded absolute rate."""
+    """Raise the post-brake target at a bounded absolute rate, never above vEgo."""
     v_ego = max(0.0, float(v_ego))
     previous = self.v63_recovery_reference_mps
     if previous is None:
@@ -338,13 +348,36 @@ class LongitudinalController(BaseLongitudinalController):
       overspeed_kph = max(0.0, (v - set_speed - P.CRUISE_DECEL_MARGIN) * CV.MS_TO_KPH)
       demand = max(demand, min(R2_OVERSPEED_REQUEST_MAX, R2_FIRST_BRAKE + 0.025 * overspeed_kph))
 
+    # V11.0 bounded active anti-surge. The ordinary overspeed entry above
+    # requires SET overshoot and a negative PID request, so it cannot see a
+    # surge that begins while the vehicle is still below SET. During the
+    # post-release recovery window, rising aEgo with no driver gas is surge
+    # evidence; a short independent confirmation feeds the same bounded brake
+    # path sooner. This never gates on propulsion.positive_agreement. The
+    # below-SET bound keeps the surge path out of the overspeed path's lane:
+    # once the vehicle climbs above SET the ordinary overspeed correction owns
+    # it, so the surge counter must not double-trigger there.
+    surge_evidence = bool(self.v63_recovery_active and not CS.out.gasPressed and
+                          float(CS.out.aEgo) >= R2_SURGE_AEGO_MIN and
+                          v <= set_speed)
+    if surge_evidence:
+      if self.new_plan:
+        self.r2_surge_counter = min(self.r2_surge_counter + 1, R2_SURGE_CONFIRM_COUNT)
+    else:
+      self.r2_surge_counter = 0
+    self.r2_surge_brake_active = self.r2_surge_counter >= R2_SURGE_CONFIRM_COUNT
+    if self.r2_surge_brake_active:
+      surge_excess = max(0.0, float(CS.out.aEgo) - R2_SURGE_AEGO_MIN)
+      demand = max(demand, min(R2_SURGE_REQUEST_MAX, R2_FIRST_BRAKE + 0.10 * surge_excess))
+
     self.filtered_aego += P.AEGO_FILTER_ALPHA * (float(CS.out.aEgo) - self.filtered_aego)
     guard = self._update_stop_guard(CS, frame, plan.brake, True, lead_state)
     if guard.active:
       demand = max(demand, plan.brake,
                    min(P.LEAD_LOOKAHEAD_TARGET_CAP, plan.lead_lookahead_brake)
                    if lead_state.closing_speed >= P.LEAD_LOOKAHEAD_MIN_CLOSING else 0.)
-    priority = urgent or motion.fast or guard.active or self.r2_overspeed_brake_active
+    priority = (urgent or motion.fast or guard.active or
+                self.r2_overspeed_brake_active or self.r2_surge_brake_active)
     need_brake = demand > P.DECEL_DEADBAND
     # Keep consecutive slowing evidence when speed error crosses zero.
     # Any preview-based pair must still use the same selected source.
@@ -403,6 +436,8 @@ class LongitudinalController(BaseLongitudinalController):
     if sng_domain or not session.allowed:
       self.r2_overspeed_counter = 0
       self.r2_overspeed_brake_active = False
+      self.r2_surge_counter = 0
+      self.r2_surge_brake_active = False
       self.r2_preview_entry_counter = 0
       self.r2_preview_history = 0
       self.r2_weak_demand_counter = 0
@@ -636,8 +671,8 @@ class LongitudinalController(BaseLongitudinalController):
         command.speed = self._v63_recover_reference(CS.out.vEgo)
         self.v62_release_reference_mps = float(command.speed)
         self.r2_gap_kph = max(0.0, (float(CS.out.vEgo) - command.speed) * 3.6)
-        self.v62_reference_reason = "v63_neutral_release_recovery"
-        command.is_accel = False
+        self.v62_reference_reason = "v63_accel_release_recovery"
+        command.is_accel = True
         command.is_decel = False
 
       elif self.v63_recovery_active:
@@ -645,8 +680,8 @@ class LongitudinalController(BaseLongitudinalController):
         command.speed = self._v63_recover_reference(CS.out.vEgo)
         self.v62_release_reference_mps = float(command.speed)
         self.r2_gap_kph = max(0.0, (float(CS.out.vEgo) - command.speed) * 3.6)
-        self.v62_reference_reason = "v63_neutral_handoff_recovery"
-        command.is_accel = False
+        self.v62_reference_reason = "v63_accel_handoff_recovery"
+        command.is_accel = True
         command.is_decel = False
 
       self.v62_applied_gap_kph = max(0.0, (float(CS.out.vEgo) - float(command.speed)) * 3.6)

@@ -695,9 +695,10 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertAlmostEqual(release.speed, held_target + self.module.V63_RECOVERY_STEP_KPH / 3.6)
     self.assertEqual(self.ctrl.v62_phase, "RELEASE")
     self.assertEqual(self.ctrl.v62_reference_reason,
-                     "v63_neutral_release_recovery")
-    self.assertFalse(release.is_accel)
+                     "v63_accel_release_recovery")
+    self.assertTrue(release.is_accel)
     self.assertFalse(release.is_decel)
+    self.assertLessEqual(release.speed, self.cs.out.vEgo + 1e-8)
     self.assertTrue(self.ctrl.v63_recovery_active)
 
   def test_v63_release_recovery_stays_inside_v60_max_gap(self):
@@ -715,8 +716,9 @@ class V60V50ScalingTests(unittest.TestCase):
       BrakeRequest(False, True, False, state=0x01), None)
     self.assertAlmostEqual((self.cs.out.vEgo - release.speed) * 3.6,
                            self.module.R2_TARGET_GAP_MAX_KPH, places=6)
-    self.assertFalse(release.is_accel)
+    self.assertTrue(release.is_accel)
     self.assertFalse(release.is_decel)
+    self.assertLessEqual(release.speed, self.cs.out.vEgo + 1e-8)
 
   def test_v62_invalid_plan_shape_is_diagnostic_only_during_braking(self):
     self.ctrl.plan_speeds = (19.0, 18.0, 17.0)
@@ -800,7 +802,7 @@ class V60V50ScalingTests(unittest.TestCase):
     self.assertFalse(req.release_pump)
     self.assertFalse(req.hydraulic)
 
-  def test_r2_release_pump_cannot_set_acceleration_mode(self):
+  def test_r2_release_pump_uses_accel_framing(self):
     self.tick(5)
     first = self.ctrl._build_command(
       self.cs, 5, self.session, self.plan, self.lead,
@@ -820,8 +822,8 @@ class V60V50ScalingTests(unittest.TestCase):
     cmd = self.ctrl._build_command(
       self.cs, frame, self.session, self.plan, self.lead,
       BrakeRequest(False, True, False, state=0x01), None)
-    self.assertLessEqual(cmd.speed, self.cs.out.vEgo)
-    self.assertFalse(cmd.is_accel)
+    self.assertLessEqual(cmd.speed, self.cs.out.vEgo + 1e-8)
+    self.assertTrue(cmd.is_accel)
     self.assertFalse(cmd.is_decel)
 
   def test_pid_positive_does_not_force_coast_with_negative_planner(self):
@@ -1097,7 +1099,8 @@ class V60V50ScalingTests(unittest.TestCase):
                   is_accel=True, is_decel=False)
     result = self._real_interlock(cmd, frame=25)
     self.assertAlmostEqual(result.speed, 19.7)
-    self.assertFalse(result.is_accel)
+    self.assertLessEqual(result.speed, self.cs.out.vEgo + 1e-8)
+    self.assertTrue(result.is_accel)
     self.assertFalse(result.is_decel)
 
   def test_integrated_interlock_preserves_postrelease_recovery_gap(self):
@@ -1110,7 +1113,8 @@ class V60V50ScalingTests(unittest.TestCase):
                   is_accel=True, is_decel=True)
     result = self._real_interlock(cmd, frame=105)
     self.assertAlmostEqual(result.speed, 19.7)
-    self.assertFalse(result.is_accel)
+    self.assertLessEqual(result.speed, self.cs.out.vEgo + 1e-8)
+    self.assertTrue(result.is_accel)
     self.assertFalse(result.is_decel)
 
   def test_postrelease_target_stops_at_set_through_release_and_ready(self):
@@ -1123,7 +1127,8 @@ class V60V50ScalingTests(unittest.TestCase):
                     is_accel=True, is_decel=False)
       result = self._real_interlock(cmd, frame=105)
       self.assertAlmostEqual(result.speed, 12.5)
-      self.assertFalse(result.is_accel)
+      self.assertLessEqual(result.speed, self.cs.out.vEgo + 1e-8)
+      self.assertTrue(result.is_accel)
       self.assertFalse(result.is_decel)
 
   def test_postrelease_target_obeys_gap_limit_after_set_change(self):
@@ -1160,7 +1165,7 @@ class V60V50ScalingTests(unittest.TestCase):
                   is_accel=True, is_decel=False)
     result = self._real_interlock(cmd, frame=105)
     self.assertEqual(result.speed, self.cs.out.vEgo)
-    self.assertFalse(result.is_accel)
+    self.assertTrue(result.is_accel)
     self.assertFalse(result.is_decel)
 
   def test_integrated_interlock_feedback_veto_after_release(self):
@@ -1171,7 +1176,7 @@ class V60V50ScalingTests(unittest.TestCase):
     result = self._real_interlock(cmd, frame=105, physical=True)
     self.assertTrue(self.ctrl.handoff_pending)
     self.assertEqual(result.speed, self.cs.out.vEgo)
-    self.assertFalse(result.is_accel)
+    self.assertTrue(result.is_accel)
     self.assertFalse(result.is_decel)
 
   def test_single_state_machine_not_second_low_speed_instance(self):

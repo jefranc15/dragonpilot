@@ -166,29 +166,35 @@ class CarController:
         command.speed = float(CS.out.vEgo)
         self.longitudinal.speed_offset = 0.0
     elif release_pump:
-      command.is_accel = False
       if moving_brake_phase and self.longitudinal.v63_recovery_active:
-        # The moving V6.3 pump tail is an actuator-release phase.  Preserve its
-        # bounded target recovery and keep both 0x273 mode bits neutral.
+        # Stock-like controlled non-neutral framing during the moving
+        # release-pump tail: ACCEL mode with a target <= vEgo.  The
+        # positive-propulsion veto lives in the longitudinal state
+        # (speed_offset=0, ramp_ready=False), not in the 0x273 mode bits.
+        command.is_accel = True
         command.is_decel = False
+        command.speed = min(command.speed, float(CS.out.vEgo))
       else:
         # Preserve historical low-speed/SNG release behavior.
+        command.is_accel = False
         command.is_decel = True
         command.speed = float(CS.out.vEgo)
         self.longitudinal.speed_offset = 0.0
     elif not fresh or physical_braking or self.longitudinal.handoff_pending:
-      # After 0x271 releases, neutralize both 0x273 mode bits until the
-      # inherited HEV handoff and brake-feedback gates allow propulsion.
-      command.is_accel = False
+      # After 0x271 releases, use stock-like controlled non-neutral framing
+      # (ACCEL mode, target <= vEgo) instead of an open-ended neutral hold.
+      # The positive-propulsion veto remains in the longitudinal state.
+      command.is_accel = True
       command.is_decel = False
       if not (moving_brake_phase and self.longitudinal.v63_recovery_active):
         command.speed = float(CS.out.vEgo)
       self.longitudinal.speed_offset = 0.0
 
-    # A neutral post-brake reference must not chase an unexplained rise beyond
-    # SET. Apply this after the mode interlock so READY preparation and the
-    # pump tail share the same boundary. Keep the existing 10.7 km/h maximum
+    # A post-brake reference must not chase an unexplained rise beyond SET.
+    # Apply this after the mode interlock so READY preparation and the pump
+    # tail share the same boundary.  Keep the existing 10.7 km/h maximum
     # reference gap if SET changes suddenly while a cycle is in progress.
+    # Framing stays ACCEL (controlled non-neutral); only the target is bounded.
     if (moving_brake_phase and not hydraulic and
         self.longitudinal.v63_recovery_active and self.longitudinal.handoff_pending and
         CS.out.canValid and isfinite(CS.out.cruiseState.speed) and
@@ -196,8 +202,6 @@ class CarController:
         CS.out.vEgo > CS.out.cruiseState.speed):
       floor = max(0.0, CS.out.vEgo - R2_TARGET_GAP_MAX_KPH / 3.6)
       command.speed = min(command.speed, max(CS.out.cruiseState.speed, floor))
-      command.is_accel = False
-      command.is_decel = False
 
     previous = getattr(self.longitudinal, 'boundary_target', None)
     if (previous is not None and command.brake_state == BrakeState.BRAKING

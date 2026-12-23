@@ -1,5 +1,6 @@
 """v11 control-path tests without any vehicle or native CAN dependencies."""
 import ast
+import inspect
 from pathlib import Path
 import runpy
 import sys
@@ -14,6 +15,7 @@ runpy.run_path(str(DIR / 'test_v66_runtime.py'))
 from selfdrive.controls.lib.dnga_motion import from_controls
 from selfdrive.car.dnga.carcontroller import CarController
 from selfdrive.car.dnga.longitudinal import LongitudinalController
+from selfdrive.car.dnga import longitudinal as v11_longitudinal
 from selfdrive.car.dnga.values import BrakeState
 from selfdrive.car.dnga import carcontroller as adapter
 
@@ -171,6 +173,101 @@ class V11Runtime(unittest.TestCase):
     self.tick(.1)
     self.assertFalse(self.ctrl.r2_overspeed_brake_active)
 
+  def test_below_set_surge_enters_bounded_brake_after_confirmation(self):
+    self.out.vEgo = self.out.vEgoRaw = 12.
+    self.out.cruiseState.speed = 14.
+    self.out.aEgo = .4
+    self.plan.accels = [.2]*17
+    self.ctrl.prev_enabled = self.ctrl.v63_recovery_active = self.ctrl.handoff_pending = True
+    first = self.tick(0.)
+    self.assertEqual(self.ctrl.r2_surge_counter, 1)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+    self.assertEqual(first.brake_state, BrakeState.READY)
+    self.assertTrue(first.is_accel)
+    self.assertFalse(first.is_decel)
+    self.assertLessEqual(first.speed, self.out.vEgo + 1e-8)
+    second = self.tick(0.)
+    self.assertTrue(self.ctrl.r2_surge_brake_active)
+    self.assertGreaterEqual(self.ctrl.v62_reference_strength,
+                            v11_longitudinal.R2_FIRST_BRAKE)
+    self.assertLessEqual(self.ctrl.v62_reference_strength,
+                         v11_longitudinal.R2_SURGE_REQUEST_MAX)
+    self.assertEqual(second.brake_state, BrakeState.BRAKING)
+    self.assertFalse(second.is_accel)
+    self.assertTrue(second.is_decel)
+    self.assertFalse(self.ctrl.v63_recovery_active)
+    self.assertTrue(self.ctrl.r2_moving)
+    self.assertAlmostEqual(self.ctrl.apply_brake, .08)
+
+  def test_surge_demand_is_bounded_for_large_aego(self):
+    self.out.vEgo = self.out.vEgoRaw = 12.
+    self.out.cruiseState.speed = 14.
+    self.out.aEgo = 5.
+    self.plan.accels = [.2]*17
+    self.ctrl.prev_enabled = self.ctrl.v63_recovery_active = self.ctrl.handoff_pending = True
+    self.tick(0.)
+    self.tick(0.)
+    self.assertGreaterEqual(self.ctrl.v62_reference_strength,
+                            v11_longitudinal.R2_FIRST_BRAKE)
+    self.assertLessEqual(self.ctrl.v62_reference_strength,
+                         v11_longitudinal.R2_SURGE_REQUEST_MAX)
+
+  def test_surge_requires_threshold_gas_free_new_plans_and_recovery(self):
+    self.out.vEgo = self.out.vEgoRaw = 12.
+    self.out.cruiseState.speed = 14.
+    self.plan.accels = [.2]*17
+    self.ctrl.prev_enabled = self.ctrl.handoff_pending = self.ctrl.v63_recovery_active = True
+    self.out.aEgo = .24
+    self.tick(0.)
+    self.tick(0.)
+    self.assertEqual(self.ctrl.r2_surge_counter, 0)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+    self.out.aEgo = .4
+    self.ctrl.v63_recovery_active = False
+    self.tick(0.)
+    self.assertEqual(self.ctrl.r2_surge_counter, 0)
+    self.ctrl.v63_recovery_active = True
+    self.out.gasPressed = True
+    self.assertIsNone(self.tick(0.))
+    self.assertEqual(self.ctrl.r2_surge_counter, 0)
+    self.out.gasPressed = False
+    self.ctrl.v63_recovery_active = True
+    self.tick(0.)
+    self.assertEqual(self.ctrl.r2_surge_counter, 1)
+    self.tick(0., fresh=False)
+    self.assertEqual(self.ctrl.r2_surge_counter, 1)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+    self.tick(0.)
+    self.assertTrue(self.ctrl.r2_surge_brake_active)
+    code = "\n".join(line.split("#", 1)[0] for line in
+                     inspect.getsource(LongitudinalController._moving_demand).splitlines())
+    self.assertNotIn("positive_agreement", code)
+
+  def test_surge_stays_below_set_and_resets_outside_recovery_domain(self):
+    self.out.vEgo = self.out.vEgoRaw = 13.
+    self.out.cruiseState.speed = 12.5
+    self.out.aEgo = .4
+    self.plan.accels = [.2]*17
+    self.ctrl.prev_enabled = self.ctrl.v63_recovery_active = self.ctrl.handoff_pending = True
+    self.assertEqual(self.tick(-.8).brake_state, BrakeState.READY)
+    self.assertEqual(self.tick(-.8).brake_state, BrakeState.READY)
+    self.assertEqual(self.ctrl.r2_surge_counter, 0)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+    self.assertEqual(self.tick(-.8).brake_state, BrakeState.BRAKING)
+    self.assertTrue(self.ctrl.r2_overspeed_brake_active)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+    self.ctrl.r2_surge_counter = 1
+    self.ctrl.r2_surge_brake_active = True
+    self.out.vEgo = self.out.vEgoRaw = 4.
+    self.tick(0.)
+    self.assertEqual(self.ctrl.r2_surge_counter, 0)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+    self.ctrl.r2_surge_counter = 1
+    self.ctrl.r2_surge_brake_active = True
+    self.ctrl._reset(0, 0.)
+    self.assertEqual(self.ctrl.r2_surge_counter, 0)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+
   def test_invalid_plan_does_not_inherit_brake(self):
     self.plan.accels = [-.7]*17
     self.assertEqual(self.tick().brake_state, BrakeState.BRAKING)
@@ -248,12 +345,25 @@ class V11Runtime(unittest.TestCase):
     self.cs.hybrid_torque_request_raw_275 = 101
     self.plan.accels = [.1]*17
     for _ in range(40):
-      self.assertFalse(self.tick(.15).is_accel)
+      cmd = self.tick(.15)
+      # V11.0 contract: handoff-pending framing is the stock-like controlled
+      # non-neutral ACCEL mode; the positive-propulsion veto lives in the
+      # target bound (<= vEgo), not in the 0x273 mode bits.
+      if cmd.brake_state == BrakeState.BRAKING:
+        self.assertFalse(cmd.is_accel)
+      else:
+        self.assertTrue(cmd.is_accel)
+        self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
     self.assertTrue(self.ctrl.handoff_pending)
     self.cs.hybrid_torque_request_raw_275 = 0
     self.cs.hybrid_friction_raw_08c = 1
     for _ in range(4):
-      self.assertFalse(self.tick(.15).is_accel)
+      cmd = self.tick(.15)
+      if cmd.brake_state == BrakeState.BRAKING:
+        self.assertFalse(cmd.is_accel)
+      else:
+        self.assertTrue(cmd.is_accel)
+        self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
     self.cs.hybrid_friction_raw_08c = 0
     for _ in range(5):
       cmd = self.tick(.15)
@@ -439,7 +549,16 @@ class V11Runtime(unittest.TestCase):
     self.plan.speeds = [12. + .12 * 10 * (k/32.)**2 for k in range(17)]
     for _ in range(55):
       cmd = self.tick(.2)
-      self.assertFalse(cmd.is_accel)
+      # V11.0 contract: genuine hydraulic BRAKING keeps DECEL framing; once
+      # 0x271 releases into the handoff/recovery phase the framing becomes the
+      # stock-like controlled non-neutral ACCEL mode with a target <= vEgo.
+      # The positive-propulsion veto lives in speed_offset=0 / the target bound,
+      # not in the 0x273 mode bits.
+      if cmd.brake_state == BrakeState.BRAKING:
+        self.assertFalse(cmd.is_accel)
+      else:
+        self.assertTrue(cmd.is_accel)
+        self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
       if self.ctrl.restart_count == 1:
         break
     self.assertEqual(self.ctrl.restart_state, 'limited')
@@ -447,10 +566,23 @@ class V11Runtime(unittest.TestCase):
 
   def test_restricted_restart_needs_independent_evidence_and_caps_offset(self):
     self.prepare_restart()
-    self.assertFalse(self.tick(.2, fresh=False).is_accel)
+    # V11.0 contract: handoff-pending framing is the stock-like controlled
+    # non-neutral ACCEL mode; the positive-propulsion veto lives in the target
+    # bound (<= vEgo), not in the 0x273 mode bits.
+    cmd = self.tick(.2, fresh=False)
+    if cmd.brake_state == BrakeState.BRAKING:
+      self.assertFalse(cmd.is_accel)
+    else:
+      self.assertTrue(cmd.is_accel)
+      self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
     self.assertEqual(self.ctrl.restart_count, 1)
     for _ in range(5):
-      self.assertFalse(self.tick(.2).is_accel)
+      cmd = self.tick(.2)
+      if cmd.brake_state == BrakeState.BRAKING:
+        self.assertFalse(cmd.is_accel)
+      else:
+        self.assertTrue(cmd.is_accel)
+        self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
     for i in range(40):
       cmd = self.tick(.2)
       self.assertTrue(cmd.is_accel)
@@ -468,7 +600,15 @@ class V11Runtime(unittest.TestCase):
     same = self.tick(.2, fresh=False)
     self.assertTrue(same.is_accel)
     self.assertAlmostEqual(previous.speed, same.speed)
-    self.assertFalse(self.tick(.2, fresh=False).is_accel)
+    # V11.0 contract: the held-plan tick keeps the stock-like controlled
+    # non-neutral ACCEL framing; the positive-propulsion veto lives in the
+    # target bound (<= vEgo), not in the 0x273 mode bits.
+    cmd = self.tick(.2, fresh=False)
+    if cmd.brake_state == BrakeState.BRAKING:
+      self.assertFalse(cmd.is_accel)
+    else:
+      self.assertTrue(cmd.is_accel)
+      self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
 
   def test_restricted_restart_aborts_and_never_pulses_on_a_retry(self):
     self.prepare_restart()
@@ -476,10 +616,20 @@ class V11Runtime(unittest.TestCase):
       self.tick(.2)
     self.assertTrue(self.ctrl.restart_limited)
     self.out.aEgo = .3
-    self.assertFalse(self.tick(.2).is_accel)
+    cmd = self.tick(.2)
+    if cmd.brake_state == BrakeState.BRAKING:
+      self.assertFalse(cmd.is_accel)
+    else:
+      self.assertTrue(cmd.is_accel)
+      self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
     self.out.aEgo = 0.
     for _ in range(30):
-      self.assertFalse(self.tick(.2).is_accel)
+      cmd = self.tick(.2)
+      if cmd.brake_state == BrakeState.BRAKING:
+        self.assertFalse(cmd.is_accel)
+      else:
+        self.assertTrue(cmd.is_accel)
+        self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
     self.assertTrue(self.ctrl.handoff_pending)
     self.cs.hybrid_torque_request_raw_275 = self.cs.hybrid_torque_actual_raw_2c9 = 0
     self.cs.hybrid_torque_raw_12a = self.cs.hybrid_torque_raw_125 = 0
@@ -514,7 +664,16 @@ class V11Runtime(unittest.TestCase):
           self.out.vEgo = self.out.vEgoRaw = 5.
         cmd = self.tick(.2, stale='125' if cause == 'stale' else None)
         self.assertFalse(self.ctrl.restart_limited)
-        self.assertTrue(cmd is None or not cmd.is_accel)
+        # V11.0 contract: the positive-propulsion veto lives in the target bound
+        # (<= vEgo), not in the 0x273 mode bits. Genuine hydraulic BRAKING keeps
+        # DECEL framing; the handoff/recovery phase is the stock-like controlled
+        # non-neutral ACCEL mode.
+        if cmd is not None:
+          if cmd.brake_state == BrakeState.BRAKING:
+            self.assertFalse(cmd.is_accel)
+          else:
+            self.assertTrue(cmd.is_accel)
+            self.assertLessEqual(cmd.speed, self.out.vEgo + 1e-8)
 
   def test_new_braking_interrupts_restricted_restart(self):
     self.prepare_restart()

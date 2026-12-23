@@ -108,7 +108,7 @@ class V63FeedbackGuardTests(unittest.TestCase):
     source = LONGITUDINAL.read_text()
     self.assertNotIn("torque_request", source)
     self.assertNotIn("torque_actual", source)
-    self.assertIn("v63_neutral_release_recovery", source)
+    self.assertIn("v63_accel_release_recovery", source)
     self.assertIn("V63_RECOVERY_STEP_KPH", source)
 
 
