@@ -268,6 +268,89 @@ class V11Runtime(unittest.TestCase):
     self.assertEqual(self.ctrl.r2_surge_counter, 0)
     self.assertFalse(self.ctrl.r2_surge_brake_active)
 
+  def test_planned_recovery_demand_suppresses_surge(self):
+    # V11.1 contract: when the planner itself is asking for positive
+    # acceleration (a post-brake recovery toward SET), the vehicle's
+    # acceleration is authorized demand, not unexplained surge. The
+    # demand-aware qualification must suppress the bounded brake here,
+    # while the same aEgo with a weaker plan still triggers (see
+    # test_below_set_surge_enters_bounded_brake_after_confirmation).
+    self.out.vEgo = self.out.vEgoRaw = 12.
+    self.out.cruiseState.speed = 14.
+    self.out.aEgo = .4
+    self.plan.accels = [.5]*17
+    self.ctrl.prev_enabled = self.ctrl.v63_recovery_active = self.ctrl.handoff_pending = True
+    for _ in range(20):
+      cmd = self.tick(0.)
+      self.assertEqual(cmd.brake_state, BrakeState.READY)
+      self.assertFalse(cmd.is_decel)
+    self.assertEqual(self.ctrl.r2_surge_counter, 0)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+    self.assertFalse(self.ctrl.r2_surge_response_used)
+
+  def test_surge_latch_prevents_chatter_across_own_release(self):
+    # V11.1 contract: the bounded anti-surge responds at most once per
+    # genuine recovery episode. Its own brake release must keep the latch
+    # set, so the short 0x21 brake cannot chatter while the vehicle
+    # recovers toward SET. This is the exact V11 live complaint.
+    self.out.vEgo = self.out.vEgoRaw = 12.
+    self.out.cruiseState.speed = 14.
+    self.out.aEgo = .4
+    self.plan.accels = [.2]*17
+    self.ctrl.prev_enabled = self.ctrl.v63_recovery_active = self.ctrl.handoff_pending = True
+    self.tick(0.)
+    self.assertEqual(self.ctrl.r2_surge_counter, 1)
+    second = self.tick(0.)
+    self.assertTrue(self.ctrl.r2_surge_brake_active)
+    self.assertTrue(self.ctrl.r2_surge_response_used)
+    self.assertTrue(self.ctrl.r2_surge_own_brake)
+    self.assertEqual(second.brake_state, BrakeState.BRAKING)
+    # The surge brake ramps down and releases naturally. The latch stays set
+    # across its own release, so the release cannot re-trigger the same brake.
+    for _ in range(20):
+      cmd = self.tick(0.)
+    self.assertFalse(self.ctrl.brake_active)
+    self.assertTrue(self.ctrl.v63_recovery_active)
+    self.assertTrue(self.ctrl.r2_surge_response_used)
+    self.assertFalse(self.ctrl.r2_surge_own_brake)
+    # Surge evidence is still present (aEgo=.4, plan=[.2]) but the latched
+    # response must not re-trigger: no further BRAKING, no chatter.
+    for _ in range(20):
+      cmd = self.tick(0.)
+      self.assertEqual(cmd.brake_state, BrakeState.READY)
+    self.assertFalse(self.ctrl.r2_surge_brake_active)
+
+  def test_genuine_brake_cycle_rearms_surge_latch(self):
+    # V11.1 contract: after the anti-surge's own bounded brake releases, a
+    # later genuine (planner-driven) brake cycle must re-arm the latch, so a
+    # genuinely new recovery episode can still receive one bounded response.
+    self.out.vEgo = self.out.vEgoRaw = 12.
+    self.out.cruiseState.speed = 14.
+    self.out.aEgo = .4
+    self.plan.accels = [.2]*17
+    self.ctrl.prev_enabled = self.ctrl.v63_recovery_active = self.ctrl.handoff_pending = True
+    self.tick(0.)
+    self.tick(0.)
+    self.assertTrue(self.ctrl.r2_surge_brake_active)
+    for _ in range(12):
+      self.tick(0.)
+    self.assertFalse(self.ctrl.brake_active)
+    self.assertTrue(self.ctrl.r2_surge_response_used)
+    # A genuine planner-driven brake cycle now runs and releases.
+    self.plan.accels = [-.6]*17
+    for _ in range(6):
+      cmd = self.tick(-.6)
+    self.assertEqual(cmd.brake_state, BrakeState.BRAKING)
+    self.plan.accels = [.2]*17
+    for _ in range(10):
+      cmd = self.tick(0.)
+    # The genuine release re-armed the latch for the next recovery episode.
+    self.assertFalse(self.ctrl.brake_active)
+    self.assertFalse(self.ctrl.r2_surge_response_used)
+    self.tick(0.)
+    self.tick(0.)
+    self.assertTrue(self.ctrl.r2_surge_brake_active)
+
   def test_invalid_plan_does_not_inherit_brake(self):
     self.plan.accels = [-.7]*17
     self.assertEqual(self.tick().brake_state, BrakeState.BRAKING)

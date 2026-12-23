@@ -48,6 +48,15 @@ R2_OVERSPEED_EXIT_MARGIN = 0.0           # Complete one correction at SET, then 
 R2_SURGE_AEGO_MIN = 0.25                 # Small positive aEgo that marks a post-brake surge.
 R2_SURGE_CONFIRM_COUNT = 2                # Two independent 20 Hz samples before the bounded brake.
 R2_SURGE_REQUEST_MAX = 0.20               # Same bounded ceiling as the overspeed correction.
+# Planned below-SET recovery also accelerates after release. Compare measured
+# acceleration against recent fresh planner/LongControl demand over the
+# nominal 0.40-0.50 s DNGA response delay, so authorized recovery is not
+# flagged as a surge. Once a bounded surge response has been spent, latch it
+# for the rest of the post-brake recovery episode: an anti-surge brake clears
+# v63_recovery_active by itself, and re-evaluating immediately after release
+# would otherwise repeat the same 0.5 s brake/READY chatter cycle.
+R2_SURGE_DEMAND_LOOKBACK_FRAMES = 50      # 0.50 s at the 100 Hz controller frame.
+R2_SURGE_EXCESS_MIN = 0.20                # Required excess above recent demand.
 # Fitted to checksum-valid OEM bus-2 0x271/0x273 and CarState observations.
 # 1,047 BRAKING frames (8 Nov + 4 older rlogs), 8-80 km/h, 0.08-0.87
 # encoded strength. Mean absolute OEM ACC gap fit error: ~0.221 km/h.
@@ -193,6 +202,9 @@ class LongitudinalController(BaseLongitudinalController):
     self.r2_overspeed_set_mps = None
     self.r2_surge_counter = 0
     self.r2_surge_brake_active = False
+    self.r2_surge_response_used = False
+    self.r2_surge_own_brake = False
+    self.r2_surge_demand = deque(maxlen=16)
     self.r2_preview_entry_counter = 0
     self.r2_preview_history = 0
     self.r2_weak_demand_counter = 0
@@ -327,6 +339,7 @@ class LongitudinalController(BaseLongitudinalController):
     if set_changed:
       self.r2_overspeed_counter = 0
       self.r2_overspeed_brake_active = False
+      self.r2_surge_response_used = False
     self.r2_overspeed_set_mps = set_speed
     overspeed_context = bool(session.allowed and plan.fresh and speed_valid and
                              plan.source in ("cruise", "lead0", "lead1") and
@@ -351,22 +364,39 @@ class LongitudinalController(BaseLongitudinalController):
     # V11.0 bounded active anti-surge. The ordinary overspeed entry above
     # requires SET overshoot and a negative PID request, so it cannot see a
     # surge that begins while the vehicle is still below SET. During the
-    # post-release recovery window, rising aEgo with no driver gas is surge
-    # evidence; a short independent confirmation feeds the same bounded brake
-    # path sooner. This never gates on propulsion.positive_agreement. The
-    # below-SET bound keeps the surge path out of the overspeed path's lane:
-    # once the vehicle climbs above SET the ordinary overspeed correction owns
-    # it, so the surge counter must not double-trigger there.
-    surge_evidence = bool(self.v63_recovery_active and not CS.out.gasPressed and
-                          float(CS.out.aEgo) >= R2_SURGE_AEGO_MIN and
-                          v <= set_speed)
+    # post-release recovery window, acceleration above recent authorized
+    # demand with no driver gas is surge evidence; a short independent
+    # confirmation feeds the same bounded brake path sooner. This never gates
+    # on propulsion.positive_agreement. The below-SET bound keeps the surge
+    # path out of the overspeed path's lane: once the vehicle climbs above SET
+    # the ordinary overspeed correction owns it, so the surge counter must not
+    # double-trigger there.
+    if not self.brake_active:
+      demand_hint = max(0.0, float(plan.accel), float(apply_accel))
+      self.r2_surge_demand.append((frame, demand_hint))
+    while (self.r2_surge_demand and
+           frame - self.r2_surge_demand[0][0] > R2_SURGE_DEMAND_LOOKBACK_FRAMES):
+      self.r2_surge_demand.popleft()
+    recent_demand = max((value for _, value in self.r2_surge_demand), default=0.0)
+    surge_active = bool(self.v63_recovery_active and not CS.out.gasPressed and
+                        v <= set_speed)
+    surge_evidence = bool(
+      surge_active
+      and not self.r2_surge_response_used
+      and float(CS.out.aEgo) >= R2_SURGE_AEGO_MIN
+      and float(CS.out.aEgo) - recent_demand >= R2_SURGE_EXCESS_MIN - 1e-9
+    )
     if surge_evidence:
       if self.new_plan:
         self.r2_surge_counter = min(self.r2_surge_counter + 1, R2_SURGE_CONFIRM_COUNT)
     else:
       self.r2_surge_counter = 0
-    self.r2_surge_brake_active = self.r2_surge_counter >= R2_SURGE_CONFIRM_COUNT
+    self.r2_surge_brake_active = bool(
+      surge_active and not self.r2_surge_response_used
+      and self.r2_surge_counter >= R2_SURGE_CONFIRM_COUNT
+    )
     if self.r2_surge_brake_active:
+      self.r2_surge_response_used = True
       surge_excess = max(0.0, float(CS.out.aEgo) - R2_SURGE_AEGO_MIN)
       demand = max(demand, min(R2_SURGE_REQUEST_MAX, R2_FIRST_BRAKE + 0.10 * surge_excess))
 
@@ -438,6 +468,9 @@ class LongitudinalController(BaseLongitudinalController):
       self.r2_overspeed_brake_active = False
       self.r2_surge_counter = 0
       self.r2_surge_brake_active = False
+      self.r2_surge_response_used = False
+      self.r2_surge_own_brake = False
+      self.r2_surge_demand.clear()
       self.r2_preview_entry_counter = 0
       self.r2_preview_history = 0
       self.r2_weak_demand_counter = 0
@@ -478,6 +511,11 @@ class LongitudinalController(BaseLongitudinalController):
         # first 50 ms CAN frame. Use historical DNGA entry ceilings rather
         # than an unbounded step; still obey existing speed/lead/curve caps.
         self.brake_active = True
+        # Remember whether this brake cycle is the bounded anti-surge's own
+        # response. Only a genuine (non-anti-surge) brake release re-arms the
+        # surge latch for the next recovery episode; the anti-surge's own
+        # release must keep it latched so it cannot chatter.
+        self.r2_surge_own_brake = bool(self.r2_surge_brake_active)
         self.curve_brake_active = bool(curve_allowed and not lead_allowed)
         self.urgent_brake = urgent or emergency
         entry = R2_FIRST_BRAKE
@@ -536,6 +574,13 @@ class LongitudinalController(BaseLongitudinalController):
         self.v63_recovery_active = True
         self.v63_recovery_complete = False
         self.v63_recovery_reference_mps = self.v62_release_reference_mps
+        # A genuine (non-anti-surge) brake release starts a fresh recovery
+        # episode, so re-arm the bounded anti-surge for it. The anti-surge's
+        # own release keeps the latch set; otherwise its release would clear
+        # v63_recovery_active and immediately re-trigger the same 0.5 s brake.
+        if not self.r2_surge_own_brake:
+          self.r2_surge_response_used = False
+        self.r2_surge_own_brake = False
       else:
         self.r2_authority = "r2_brake_ramp_down"
         return BrakeRequest(True, False, False)
